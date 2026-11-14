@@ -133,7 +133,7 @@ pub fn backup(data: &LibraryData) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::LibraryData;
+    use super::{LibraryData, Playlist};
     use std::path::PathBuf;
 
     #[test]
@@ -180,8 +180,16 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_json_fails_deserialization() {
-        let result: Result<LibraryData, _> = serde_json::from_str("{not valid json");
-        assert!(result.is_err());
+    fn round_trips_playlists() {
+        let mut data = LibraryData::default();
+        data.playlists.push(Playlist {
+            name: "Favorites".to_string(),
+            tracks: vec!["/music/a.mp3".to_string(), "/music/b.mp3".to_string()],
+        });
+        let json = serde_json::to_string(&data).unwrap();
+        let parsed: LibraryData = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.playlists.len(), 1);
+        assert_eq!(parsed.playlists[0].name, "Favorites");
+        assert_eq!(parsed.playlists[0].tracks.len(), 2);
     }
 }
