@@ -25,6 +25,13 @@ pub struct MetadataOverride {
     pub year: Option<u32>,
 }
 
+/// A saved playback position (whole seconds) for one media file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PositionEntry {
+    pub path: String,
+    pub seconds: u64,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct LibraryData {
     #[serde(default, alias = "tracks")]
@@ -47,6 +54,8 @@ pub struct LibraryData {
     pub favorites: Vec<String>,
     #[serde(default)]
     pub history: Vec<String>,
+    #[serde(default)]
+    pub positions: Vec<PositionEntry>,
 }
 
 pub type Sections = (
@@ -96,6 +105,7 @@ impl LibraryData {
             overrides: Vec::new(),
             favorites: Vec::new(),
             history: Vec::new(),
+            positions: Vec::new(),
         }
     }
 
@@ -159,7 +169,7 @@ pub fn backup(data: &LibraryData) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LibraryData, MetadataOverride, Playlist};
+    use super::{LibraryData, MetadataOverride, Playlist, PositionEntry};
     use std::path::PathBuf;
 
     #[test]
@@ -214,6 +224,20 @@ mod tests {
         let parsed: LibraryData = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.favorites, vec!["/music/a.mp3"]);
         assert_eq!(parsed.history, vec!["/music/b.mp3", "/music/a.mp3"]);
+    }
+
+    #[test]
+    fn round_trips_positions() {
+        let mut data = LibraryData::default();
+        data.positions.push(PositionEntry {
+            path: "/music/a.mp3".to_string(),
+            seconds: 125,
+        });
+        let json = serde_json::to_string(&data).unwrap();
+        let parsed: LibraryData = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.positions.len(), 1);
+        assert_eq!(parsed.positions[0].path, "/music/a.mp3");
+        assert_eq!(parsed.positions[0].seconds, 125);
     }
 
     #[test]

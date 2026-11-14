@@ -10,7 +10,7 @@ use crate::domain;
 use crate::domain::LibrarySection;
 use crate::media;
 use crate::storage;
-use crate::storage::MetadataOverride;
+use crate::storage::{MetadataOverride, PositionEntry};
 use playback::{Playback, UpNext};
 
 use storage::LibraryData;
@@ -66,6 +66,7 @@ pub struct LibraryApp {
     pub overrides: HashMap<PathBuf, MetadataOverride>,
     pub favorites: Vec<PathBuf>,
     pub history: Vec<PathBuf>,
+    pub positions: HashMap<PathBuf, Duration>,
     pub quick_view: Option<QuickView>,
     pub editing: Option<EditDraft>,
     pub status: Option<String>,
@@ -96,6 +97,11 @@ impl LibraryApp {
                     .collect();
                 app.favorites = data.favorites.into_iter().map(PathBuf::from).collect();
                 app.history = data.history.into_iter().map(PathBuf::from).collect();
+                app.positions = data
+                    .positions
+                    .into_iter()
+                    .map(|e| (PathBuf::from(&e.path), Duration::from_secs(e.seconds)))
+                    .collect();
                 app.sort_ascending = true;
             }
             Err(error) => {
@@ -241,6 +247,16 @@ impl LibraryApp {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        let mut positions: Vec<PositionEntry> = self
+            .positions
+            .iter()
+            .map(|(p, d)| PositionEntry {
+                path: p.to_string_lossy().into_owned(),
+                seconds: d.as_secs(),
+            })
+            .collect();
+        positions.sort_by(|a, b| a.path.cmp(&b.path));
+        data.positions = positions;
         match storage::save(&data) {
             Ok(()) => {
                 self.dirty = false;
@@ -303,12 +319,42 @@ impl LibraryApp {
         }
     }
 
+    /// Save the current audio position for the track that is playing, so it can
+    /// be resumed later (Continue Listening).
+    fn remember_position(&mut self) {
+        if let Some(path) = self.playback.current_path().cloned() {
+            let position = self.playback.position();
+            if position > Duration::from_secs(2) {
+                self.positions.insert(path, position);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Seek to a saved position if there is a meaningful one to resume from.
+    fn resume_position(&mut self, path: &PathBuf) {
+        let Some(saved) = self.positions.get(path).copied() else {
+            return;
+        };
+        if saved <= Duration::from_secs(3) {
+            return;
+        }
+        if let Some(duration) = self.playback.duration() {
+            if saved >= duration.saturating_sub(Duration::from_secs(5)) {
+                return; // near the end, start fresh
+            }
+        }
+        let _ = self.playback.seek(saved);
+    }
+
     fn play_track_for_section(&mut self, section: LibrarySection, index: usize) {
         let files = self.files_for_section(section);
         if let Some(path) = files.get(index).cloned() {
+            self.remember_position();
             if let Err(error) = self.playback.play_file(path.clone()) {
                 self.error = Some(error.to_string());
             } else {
+                self.resume_position(&path);
                 self.queue.play_now(path.clone());
                 domain::push_history(&mut self.history, path);
                 self.dirty = true;
@@ -319,6 +365,7 @@ impl LibraryApp {
     }
 
     fn skip_track(&mut self, forward: bool) {
+        self.remember_position();
         let path = if forward {
             self.queue.next()
         } else {
@@ -329,6 +376,7 @@ impl LibraryApp {
                 self.error = Some(error.to_string());
                 self.queue.set_current(None);
             } else {
+                self.resume_position(&path);
                 domain::push_history(&mut self.history, path);
                 self.dirty = true;
                 self.status = None;
@@ -476,6 +524,16 @@ impl LibraryApp {
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect();
+                let mut positions: Vec<PositionEntry> = self
+                    .positions
+                    .iter()
+                    .map(|(p, d)| PositionEntry {
+                        path: p.to_string_lossy().into_owned(),
+                        seconds: d.as_secs(),
+                    })
+                    .collect();
+                positions.sort_by(|a, b| a.path.cmp(&b.path));
+                data.positions = positions;
                 match storage::backup(&data) {
                     Ok(path) => {
                         self.status = Some(format!("Backup saved to {}", path.display()));
@@ -1011,6 +1069,7 @@ impl LibraryApp {
                     self.playback.toggle();
                 }
                 if ui.button("⏹").on_hover_text("Stop").clicked() {
+                    self.remember_position();
                     self.playback.stop();
                     self.queue.set_current(None);
                 }
@@ -1119,6 +1178,7 @@ impl LibraryApp {
         if let Err(error) = self.playback.play_file(path.clone()) {
             self.error = Some(error.to_string());
         } else {
+            self.resume_position(&path);
             self.queue.play_at(index);
             self.dirty = true;
             self.status = None;
@@ -1166,6 +1226,10 @@ impl eframe::App for LibraryApp {
         if self.playback.finished() {
             self.skip_track(true);
             if self.playback.finished() {
+                if let Some(path) = self.playback.current_path().cloned() {
+                    self.positions.remove(&path);
+                    self.dirty = true;
+                }
                 self.playback.stop();
                 self.queue.set_current(None);
             }
