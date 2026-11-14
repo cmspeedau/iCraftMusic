@@ -8,6 +8,7 @@ use eframe::egui;
 
 use crate::domain;
 use crate::domain::LibrarySection;
+use crate::l10n::{self, Locale};
 use crate::media;
 use crate::storage;
 use crate::storage::{MetadataOverride, PositionEntry};
@@ -67,6 +68,7 @@ pub struct LibraryApp {
     pub favorites: Vec<PathBuf>,
     pub history: Vec<PathBuf>,
     pub positions: HashMap<PathBuf, Duration>,
+    pub locale: Locale,
     pub quick_view: Option<QuickView>,
     pub editing: Option<EditDraft>,
     pub status: Option<String>,
@@ -391,14 +393,21 @@ impl LibraryApp {
     }
 
     fn show_navigation(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("LIBRARY").small().weak());
+        ui.label(egui::RichText::new(self.tr("nav.library")).small().weak());
         ui.add_space(8.0);
 
         for section in LibrarySection::ALL {
             let selected = self.quick_view.is_none()
                 && self.selected_playlist.is_none()
                 && self.selected_section == section;
-            if ui.selectable_label(selected, section.label()).clicked() {
+            let key = match section {
+                LibrarySection::Music => "section.music",
+                LibrarySection::Movies => "section.movies",
+                LibrarySection::TvShows => "section.tv_shows",
+                LibrarySection::Podcasts => "section.podcasts",
+            };
+            let label = self.tr(key);
+            if ui.selectable_label(selected, label).clicked() {
                 self.selected_section = section;
                 self.quick_view = None;
                 self.selected_playlist = None;
@@ -410,14 +419,15 @@ impl LibraryApp {
         }
 
         ui.add_space(16.0);
-        ui.label(egui::RichText::new("SHORTCUTS").small().weak());
+        ui.label(egui::RichText::new(self.tr("nav.shortcuts")).small().weak());
         ui.add_space(8.0);
-        for (view, label) in [
-            (QuickView::Favorites, "Favorites"),
-            (QuickView::History, "Play history"),
-            (QuickView::RecentlyAdded, "Recently added"),
+        for (view, key) in [
+            (QuickView::Favorites, "shortcut.favorites"),
+            (QuickView::History, "shortcut.history"),
+            (QuickView::RecentlyAdded, "shortcut.recently_added"),
         ] {
             let selected = self.quick_view == Some(view);
+            let label = self.tr(key);
             if ui.selectable_label(selected, label).clicked() {
                 self.quick_view = Some(view);
                 self.selected_playlist = None;
@@ -429,11 +439,11 @@ impl LibraryApp {
         }
 
         ui.add_space(24.0);
-        ui.label(egui::RichText::new("PLAYLISTS").small().weak());
+        ui.label(egui::RichText::new(self.tr("nav.playlists")).small().weak());
         ui.add_space(8.0);
 
         if self.playlists.is_empty() {
-            ui.label(egui::RichText::new("No playlists yet").weak());
+            ui.label(egui::RichText::new(self.tr("nav.no_playlists")).weak());
         } else {
             for (index, playlist) in self.playlists.clone().iter().enumerate() {
                 let selected = self.quick_view.is_none() && self.selected_playlist == Some(index);
@@ -444,7 +454,7 @@ impl LibraryApp {
                 }
             }
         }
-        if ui.button("New playlist").clicked() {
+        if ui.button(self.tr("button.new_playlist")).clicked() {
             let name = format!("Playlist {}", self.playlists.len() + 1);
             self.playlists.push(storage::Playlist {
                 name,
@@ -457,24 +467,49 @@ impl LibraryApp {
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.separator();
-            ui.label(egui::RichText::new("No device connected").small().weak());
-            ui.label(egui::RichText::new("DEVICE").small().weak());
+            ui.label(egui::RichText::new(self.tr("nav.no_device")).small().weak());
+            ui.label(egui::RichText::new(self.tr("nav.device")).small().weak());
         });
     }
 
     fn show_empty_state(&self, ui: &mut egui::Ui) {
+        let message = self.section_empty_message();
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::symmetric(28, 32))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.vertical_centered(|ui| {
                     ui.add_space(30.0);
-                    ui.heading(self.selected_section.empty_message());
+                    ui.heading(message);
                     ui.add_space(8.0);
                     ui.label("This section is not connected to a media library yet.");
                     ui.add_space(30.0);
                 });
             });
+    }
+
+    fn tr(&self, key: &'static str) -> &'static str {
+        l10n::tr(self.locale, key)
+    }
+
+    fn section_heading(&self) -> &'static str {
+        let key = match self.selected_section {
+            LibrarySection::Music => "section.music",
+            LibrarySection::Movies => "section.movies",
+            LibrarySection::TvShows => "section.tv_shows",
+            LibrarySection::Podcasts => "section.podcasts",
+        };
+        self.tr(key)
+    }
+
+    fn section_empty_message(&self) -> &'static str {
+        let key = match self.selected_section {
+            LibrarySection::Music => "empty.music",
+            LibrarySection::Movies => "empty.movies",
+            LibrarySection::TvShows => "empty.tv_shows",
+            LibrarySection::Podcasts => "empty.podcasts",
+        };
+        self.tr(key)
     }
 
     fn show_media_section(&mut self, ui: &mut egui::Ui, section: LibrarySection) {
@@ -490,23 +525,22 @@ impl LibraryApp {
 
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{} files", files.len()));
-            if ui
-                .button(if self.sort_ascending {
-                    "Sort: A-Z"
-                } else {
-                    "Sort: Z-A"
-                })
-                .clicked()
-            {
+            let sort_key = if self.sort_ascending {
+                "button.sort_asc"
+            } else {
+                "button.sort_desc"
+            };
+            let sort_label = self.tr(sort_key);
+            if ui.button(sort_label).clicked() {
                 self.sort_ascending = !self.sort_ascending;
             }
-            if ui.button("Add files…").clicked() {
+            if ui.button(self.tr("button.add_files")).clicked() {
                 self.add_files_to_section(section);
             }
-            if ui.button("Add folder…").clicked() {
+            if ui.button(self.tr("button.add_folder")).clicked() {
                 self.add_folder_to_section(section);
             }
-            if section == LibrarySection::Music && ui.button("Backup library…").clicked() {
+            if section == LibrarySection::Music && ui.button(self.tr("button.backup")).clicked() {
                 let mut data = LibraryData::from_sections(
                     &self.music_files,
                     &self.movie_files,
@@ -666,7 +700,7 @@ impl LibraryApp {
                             }
                         }
                         if is_audio
-                            && ui.button("Play now").clicked()
+                            && ui.button(self.tr("button.play_now")).clicked()
                             && let Some(real_index) = files.iter().position(|p| p == &path)
                         {
                             self.play_track_for_section(section, real_index);
@@ -681,13 +715,13 @@ impl LibraryApp {
                                 self.dirty = true;
                             }
                         }
-                        if is_audio && ui.button("Add to Up Next").clicked() {
+                        if is_audio && ui.button(self.tr("button.add_to_up_next")).clicked() {
                             self.queue.enqueue(path.clone());
                             self.dirty = true;
                         }
                         if is_audio
                             && !self.playlists.is_empty()
-                            && ui.button("Add to playlist").clicked()
+                            && ui.button(self.tr("button.add_to_playlist")).clicked()
                         {
                             let target = self.selected_playlist.unwrap_or(0);
                             if let Some(pl) = self.playlists.get_mut(target) {
@@ -697,14 +731,13 @@ impl LibraryApp {
                                 }
                             }
                         }
-                        if ui
-                            .button(if self.editing.as_ref().is_some_and(|d| d.path == path) {
-                                "Close edit"
-                            } else {
-                                "Edit"
-                            })
-                            .clicked()
-                        {
+                        let editing_this = self.editing.as_ref().is_some_and(|d| d.path == path);
+                        let edit_label = if editing_this {
+                            self.tr("button.close_edit")
+                        } else {
+                            self.tr("button.edit")
+                        };
+                        if ui.button(edit_label).clicked() {
                             if self.editing.as_ref().is_some_and(|d| d.path == path) {
                                 self.editing = None;
                             } else {
@@ -784,7 +817,7 @@ impl LibraryApp {
 
         match view {
             QuickView::History => {
-                if ui.button("Clear history").clicked() {
+                if ui.button(self.tr("button.clear_history")).clicked() {
                     self.history.clear();
                     self.dirty = true;
                 }
@@ -832,7 +865,7 @@ impl LibraryApp {
                                     .to_string()
                             });
                         ui.label(title);
-                        if ui.button("Play").clicked() {
+                        if ui.button(self.tr("button.play")).clicked() {
                             if let Some(real_index) =
                                 self.music_files.iter().position(|p| p == &path)
                             {
@@ -843,7 +876,9 @@ impl LibraryApp {
                                 self.play_track_for_section(LibrarySection::Podcasts, pod_index);
                             }
                         }
-                        if view == QuickView::History && ui.button("Remove").clicked() {
+                        if view == QuickView::History
+                            && ui.button(self.tr("button.remove")).clicked()
+                        {
                             if let Some(pos) = self.history.iter().position(|p| p == &path) {
                                 self.history.remove(pos);
                                 self.dirty = true;
@@ -1249,10 +1284,10 @@ impl eframe::App for LibraryApp {
                 ui.horizontal(|ui| {
                     ui.heading("iCraftMusic");
                     ui.add_space(20.0);
+                    let hint = self.tr("search.hint");
                     ui.add_sized(
                         [ui.available_width().min(420.0), 32.0],
-                        egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("Search your library"),
+                        egui::TextEdit::singleline(&mut self.search).hint_text(hint),
                     );
                     ui.add_space(8.0);
                     if self.scanning {
@@ -1260,7 +1295,7 @@ impl eframe::App for LibraryApp {
                             "Scanning... {} files found",
                             self.scan_progress.lock().unwrap().files_found
                         ));
-                    } else if ui.button("Refresh library").clicked() {
+                    } else if ui.button(self.tr("button.refresh")).clicked() {
                         if !self.scan_roots.is_empty() {
                             self.start_scan(ui.ctx().clone());
                         } else {
@@ -1303,11 +1338,12 @@ impl eframe::App for LibraryApp {
                     ui.add_space(8.0);
                 }
                 if let Some(view) = self.quick_view {
-                    let label = match view {
-                        QuickView::Favorites => "Favorites",
-                        QuickView::History => "Play history",
-                        QuickView::RecentlyAdded => "Recently added",
+                    let key = match view {
+                        QuickView::Favorites => "shortcut.favorites",
+                        QuickView::History => "shortcut.history",
+                        QuickView::RecentlyAdded => "shortcut.recently_added",
                     };
+                    let label = self.tr(key);
                     ui.heading(label);
                     ui.add_space(16.0);
                     self.show_quick_view(ui, view);
@@ -1318,12 +1354,14 @@ impl eframe::App for LibraryApp {
                         self.show_playlist(ui, index, &playlist);
                     } else {
                         self.selected_playlist = None;
-                        ui.heading(self.selected_section.label());
+                        let heading = self.section_heading();
+                        ui.heading(heading);
                         ui.add_space(16.0);
                         self.show_media_section(ui, self.selected_section);
                     }
                 } else {
-                    ui.heading(self.selected_section.label());
+                    let heading = self.section_heading();
+                    ui.heading(heading);
                     ui.add_space(16.0);
                     self.show_media_section(ui, self.selected_section);
                 }

@@ -35,8 +35,10 @@ pub enum LibrarySection {
 }
 
 impl LibrarySection {
-    pub const ALL: [Self; 4] = [Self::Music, Self::Movies, Self::TvShows, Self::Podcasts];
+    #[allow(dead_code)] // kept as a stable public API and exercised in tests
+    pub const ALL: [Self; 1 + 3] = [Self::Music, Self::Movies, Self::TvShows, Self::Podcasts];
 
+    #[allow(dead_code)] // labels are resolved through l10n in the UI
     pub const fn label(self) -> &'static str {
         match self {
             Self::Music => "Music",
@@ -46,6 +48,7 @@ impl LibrarySection {
         }
     }
 
+    #[allow(dead_code)] // empty messages are resolved through l10n in the UI
     pub const fn empty_message(self) -> &'static str {
         match self {
             Self::Music => "Your music library is empty.",
