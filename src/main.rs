@@ -2,6 +2,7 @@ mod app;
 mod domain;
 mod media;
 mod storage;
+mod video;
 
 use app::LibraryApp;
 

@@ -9,6 +9,13 @@ These instructions apply to all work in this repository. Follow any more specifi
 - Do not introduce another programming language, UI toolkit, or application framework for application functionality. Build scripts and platform packaging/integration tooling may use platform-appropriate tools only when necessary, and must not replace or duplicate the Rust/egui/eframe application.
 - Consult `README.md`, `ROADMAP.md`, and `PRODUCT-TECHNICAL-PLAN.md` before changing product behavior or architecture. Treat roadmap capabilities as plans unless implementation and tests verify them.
 
+## Skills
+
+- Load the skill that matches the task before starting. This repository is Rust with egui and eframe, so most work needs `rust`, test changes need `rust-testing`, UI work needs `egui`, repository operations need `git`, and skill maintenance needs `skill-creator`.
+- Load the `antislop` core before any UI, copy, comment, or layout work, with the matching skill: `antislop-ui` for interface and visual decisions, `antislop-human` for contrast, keyboard, and states, `antislop-layoutmobile` for reflow and narrow-window behavior, `antislop-copywriting` for user-facing text and documentation, and `antislop-code` when editing comments. `antislop-code` changes comments only, never executable code.
+- Resolve the antislop mode from its core (ask during or after when no preference is saved), and run its Delivery Gate before delivering. Audit findings live in `anti-slop/`, which is local-only and git-ignored; do not commit it or assume it exists in a fresh clone.
+- This is a desktop egui application, not a web page. Map each web-oriented antislop rule to its egui equivalent and mark the rest not applicable with a reason; never report a pass for a check that does not apply.
+
 ## Before changing code
 
 - Inspect the repository structure, relevant source, tests, configuration, and documentation; do not assume files or tooling exist.

@@ -1,1 +1,4 @@
 /target/
+
+# Local antislop audit output, not part of the published repository.
+/anti-slop/

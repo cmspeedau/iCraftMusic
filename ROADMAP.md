@@ -1,6 +1,6 @@
 # iCraftMusic Roadmap
 
-This roadmap is a starting point for planning. Priorities and sequencing may change as the project’s platform, architecture, and community needs become clearer. “Done” means the milestone has a usable, documented outcome—not just a placeholder.
+This roadmap is a starting point for planning. Priorities and sequencing may change as the project’s platform, architecture, and community needs become clearer. “Done” means the milestone has a usable, documented outcome, not just a placeholder.
 
 ## Guiding principles
 
@@ -10,7 +10,7 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 - Treat device compatibility as a first-class feature, with safe transfer and clear diagnostics.
 - Ship incremental, testable milestones and document supported platforms and formats.
 
-## Phase 0 — Define the foundation
+## Phase 0: Define the foundation
 
 - [x] Decide target desktop platforms and application architecture.
   - Target **macOS, Windows, and Linux** desktop releases.
@@ -45,7 +45,7 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 
 **Milestone:** A reviewed product and technical plan that can guide a first implementation, including platform/architecture decisions, initial format and metadata policy, data-safety principles, contribution basics, and a core library/device UX prototype.
 
-## Phase 1 — Core library MVP
+## Phase 1: Core library MVP
 
 - [x] Build the initial application shell and responsive library interface.
   - Provides persistent navigation for Music, Movies, TV Shows, and Podcasts, an initial playlists/collections area, a global-search entry point, a disconnected-device status, and media-specific empty states.
@@ -64,7 +64,7 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 
 **Milestone:** Users can build and manage a dependable local media library.
 
-## Phase 2 — Playback and polish
+## Phase 2: Playback and polish
 
 - [ ] Add playback appropriate to supported media types and platforms.
   - Initial music-only playback slice added with Rodio/Symphonia: users can choose local audio files and play, pause, stop, seek, and skip among files added in the current session.
@@ -82,7 +82,7 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 
 **Milestone:** A polished day-to-day media browsing and playback experience.
 
-## Phase 3 — Playlists and library care
+## Phase 3: Playlists and library care
 
 - [ ] Support **smart playlists** built from user-defined rules (for example, genre, rating, date added, or play count), with predictable updates as library items change.
 - [ ] Add library health tools to identify missing files, duplicates, and incomplete metadata; provide review and confirmation before applying fixes.
@@ -90,7 +90,7 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 
 **Milestone:** Users can organize collections flexibly and maintain them without risking unintended changes.
 
-## Phase 4 — Audiophile library and playback
+## Phase 4: Audiophile library and playback
 
 - [ ] Document supported lossless and high-resolution audio formats, sample rates, bit depths, and metadata/tagging limitations.
 - [ ] Display audio properties (codec, lossless/lossy status, sample rate, bit depth, channel count, and bitrate) and make them searchable/filterable.
@@ -103,7 +103,7 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 
 **Milestone:** Listeners can understand their files and configure high-quality playback with honest, device-dependent capability reporting.
 
-## Phase 5 — Device syncing foundation
+## Phase 5: Device syncing foundation
 
 - [ ] Define a device capability model and a safe sync workflow.
 - [ ] Detect and identify supported devices, showing connection and storage status.
@@ -114,7 +114,7 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 
 **Milestone:** A reliable, transparent sync engine with a tested device abstraction.
 
-## Phase 6 — iPod and Rockbox support
+## Phase 6: iPod and Rockbox support
 
 - [ ] Research and document supported iPod models, connection modes, and limitations.
 - [ ] Implement and test iPod syncing, including playlists and artwork where supported.
@@ -124,7 +124,7 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 
 **Milestone:** Users can sync to explicitly documented iPod and Rockbox configurations.
 
-## Phase 7 — Expand and mature
+## Phase 7: Expand and mature
 
 - [ ] Improve podcast workflows, such as episode status and organization, based on user needs.
 - [ ] Consider additional metadata providers, subtitle/artwork support, and portable players.
@@ -140,4 +140,4 @@ Cloud accounts, streaming services, remote hosting, and automatic destructive li
 
 ## How to contribute
 
-Open an issue to discuss a feature, platform, format, or device before beginning substantial implementation. Bug reports should include the application version, operating system, relevant media/device details, and steps to reproduce—without sharing private media or personal data.
+Open an issue to discuss a feature, platform, format, or device before beginning substantial implementation. Bug reports should include the application version, operating system, relevant media/device details, and steps to reproduce, without sharing private media or personal data.

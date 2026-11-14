@@ -18,6 +18,10 @@ serde_json = "1.0"
 dirs = "6.0"
 symphonia = { version = "0.5", features = ["mp3", "flac", "wav", "ogg", "vorbis", "aac", "isomp4"] }
 playback = { path = "crates/playback" }
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+gstreamer-audio = "0.25"
 
 [dev-dependencies]
 tempfile = "3"

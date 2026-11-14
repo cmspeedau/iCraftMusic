@@ -27,6 +27,8 @@ pub struct LibraryApp {
     pub queue: UpNext,
     pub show_queue: bool,
     pub playback: Playback,
+    pub video: crate::video::VideoPlayer,
+    pub playing_video: Option<PathBuf>,
     pub status: Option<String>,
     pub storage_error: Option<String>,
     pub dirty: bool,
@@ -274,6 +276,10 @@ impl LibraryApp {
             let selected = self.selected_section == section;
             if ui.selectable_label(selected, section.label()).clicked() {
                 self.selected_section = section;
+                if self.playing_video.is_some() {
+                    self.video.stop();
+                    self.playing_video = None;
+                }
             }
         }
 
@@ -312,6 +318,13 @@ impl LibraryApp {
         let files = self.files_for_section(section).clone();
         let is_audio = Self::is_audio_section(section);
 
+        // Embedded video surface (like iTunes): when a video is playing, the
+        // content area becomes the player instead of the file list.
+        if !is_audio && self.playing_video.is_some() {
+            self.show_video_surface(ui);
+            return;
+        }
+
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{} files", files.len()));
             if ui.button("Add files…").clicked() {
@@ -346,7 +359,7 @@ impl LibraryApp {
             if is_audio {
                 ui.label("Playback supports local MP3, FLAC, WAV, Ogg/Vorbis, and MP4/M4A audio in this build.");
             } else {
-                ui.label("Video playback is not yet implemented.");
+                ui.label("Video playback uses GStreamer on Linux; an embedded player opens when you press Play.");
             }
             return;
         }
@@ -373,6 +386,15 @@ impl LibraryApp {
                         {
                             self.play_track_for_section(section, real_index);
                         }
+                        if !is_audio && ui.button("Play").clicked() {
+                            self.playing_video = Some(path.clone());
+                            if let Err(error) = self.video.play_file(path.clone(), ui.ctx()) {
+                                self.status = Some(error);
+                                self.playing_video = None;
+                            } else {
+                                self.dirty = true;
+                            }
+                        }
                         if is_audio && ui.button("Add to Up Next").clicked() {
                             self.queue.enqueue(path.clone());
                             self.dirty = true;
@@ -382,6 +404,101 @@ impl LibraryApp {
                 });
             }
         });
+    }
+
+    fn show_video_surface(&mut self, ui: &mut egui::Ui) {
+        if ui.button("← Back to list").clicked() {
+            self.video.stop();
+            self.playing_video = None;
+            return;
+        }
+        ui.add_space(8.0);
+
+        if let Some(error) = self.video.error().map(str::to_owned) {
+            ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
+            ui.add_space(8.0);
+        }
+
+        // Video frame.
+        let available = ui.available_size();
+        let (rect, _response) = ui.allocate_exact_size(
+            egui::vec2(
+                available.x,
+                (available.x * 9.0 / 16.0).min(available.y - 80.0),
+            ),
+            egui::Sense::hover(),
+        );
+        if let Some(texture) = self.video.texture() {
+            ui.painter().image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            ui.painter()
+                .rect_filled(rect, 4.0, egui::Color32::from_gray(20));
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Loading…",
+                egui::FontId::proportional(14.0),
+                egui::Color32::GRAY,
+            );
+        }
+
+        ui.add_space(8.0);
+
+        // Transport.
+        ui.horizontal(|ui| {
+            if ui
+                .button(if self.video.is_playing() {
+                    "⏸"
+                } else {
+                    "▶"
+                })
+                .clicked()
+            {
+                self.video.toggle();
+            }
+            if ui.button("⏹").clicked() {
+                self.video.stop();
+                self.playing_video = None;
+            }
+
+            let duration = self
+                .video
+                .duration()
+                .map(|d| d.as_secs_f32())
+                .unwrap_or(0.0);
+            let mut position = self.video.position().as_secs_f32();
+            if duration > 0.0 {
+                let response = ui.add_sized(
+                    [ui.available_width().max(80.0), 18.0],
+                    egui::Slider::new(&mut position, 0.0..=duration).show_value(false),
+                );
+                if response.drag_stopped() || response.clicked() {
+                    self.video.seek(Duration::from_secs_f32(position));
+                }
+            }
+            ui.label(crate::domain::format_time(self.video.position()));
+            if let Some(d) = self.video.duration() {
+                ui.label(format!("/ {}", crate::domain::format_time(d)));
+            }
+        });
+
+        if let Some(path) = self.playing_video.clone() {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Unknown file"),
+                )
+                .small()
+                .weak(),
+            );
+        }
     }
 
     fn show_player_controls(&mut self, ui: &mut egui::Ui) {
@@ -511,8 +628,8 @@ impl LibraryApp {
 impl eframe::App for LibraryApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui.ctx().set_visuals(egui::Visuals::dark());
-        if self.playback.current_path().is_some() || self.scanning {
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        if self.playback.current_path().is_some() || self.scanning || self.video.is_playing() {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
 
         // Handle drag-and-drop of files and folders
@@ -554,6 +671,7 @@ impl eframe::App for LibraryApp {
         }
 
         self.poll_scan_result();
+        self.video.update(ui.ctx());
 
         egui::Panel::top("top_bar")
             .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(20, 14)))
