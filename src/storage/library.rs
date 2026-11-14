@@ -43,6 +43,10 @@ pub struct LibraryData {
     pub playlists: Vec<Playlist>,
     #[serde(default)]
     pub overrides: Vec<MetadataOverride>,
+    #[serde(default)]
+    pub favorites: Vec<String>,
+    #[serde(default)]
+    pub history: Vec<String>,
 }
 
 pub type Sections = (
@@ -90,6 +94,8 @@ impl LibraryData {
                 .collect(),
             playlists: Vec::new(),
             overrides: Vec::new(),
+            favorites: Vec::new(),
+            history: Vec::new(),
         }
     }
 
@@ -197,6 +203,17 @@ mod tests {
         assert_eq!(data.music, vec!["/a.mp3"]);
         assert!(data.movies.is_empty());
         assert!(data.queue.is_empty());
+    }
+
+    #[test]
+    fn round_trips_favorites_and_history() {
+        let mut data = LibraryData::default();
+        data.favorites = vec!["/music/a.mp3".to_string()];
+        data.history = vec!["/music/b.mp3".to_string(), "/music/a.mp3".to_string()];
+        let json = serde_json::to_string(&data).unwrap();
+        let parsed: LibraryData = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.favorites, vec!["/music/a.mp3"]);
+        assert_eq!(parsed.history, vec!["/music/b.mp3", "/music/a.mp3"]);
     }
 
     #[test]

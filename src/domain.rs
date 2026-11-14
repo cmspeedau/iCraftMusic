@@ -1,6 +1,30 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Maximum number of entries retained in the play history.
+pub const HISTORY_CAP: usize = 200;
+
+/// Record a play: most-recent first, deduplicated, capped.
+pub fn push_history(history: &mut Vec<PathBuf>, path: PathBuf) {
+    history.retain(|p| p != &path);
+    history.insert(0, path);
+    history.truncate(HISTORY_CAP);
+}
+
+/// Toggle a favorite. Returns true if the path is now a favorite.
+pub fn toggle_favorite(favorites: &mut Vec<PathBuf>, path: &PathBuf) -> bool {
+    match favorites.iter().position(|p| p == path) {
+        Some(pos) => {
+            favorites.remove(pos);
+            false
+        }
+        None => {
+            favorites.push(path.clone());
+            true
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LibrarySection {
     #[default]
@@ -115,5 +139,45 @@ mod tests {
         let tracks = vec![PathBuf::from("/music/song.mp3")];
         let result = filter_tracks(&tracks, "  song  ");
         assert_eq!(result.len(), 1);
+    }
+
+    #[test]
+    fn push_history_is_most_recent_first_and_deduped() {
+        let mut history = Vec::new();
+        push_history(&mut history, PathBuf::from("/a.mp3"));
+        push_history(&mut history, PathBuf::from("/b.mp3"));
+        assert_eq!(
+            history,
+            vec![PathBuf::from("/b.mp3"), PathBuf::from("/a.mp3")]
+        );
+        // Replaying /a moves it to the front without duplicating it.
+        push_history(&mut history, PathBuf::from("/a.mp3"));
+        assert_eq!(
+            history,
+            vec![PathBuf::from("/a.mp3"), PathBuf::from("/b.mp3")]
+        );
+    }
+
+    #[test]
+    fn push_history_is_capped() {
+        let mut history = Vec::new();
+        for i in 0..(HISTORY_CAP + 10) {
+            push_history(&mut history, PathBuf::from(format!("/track{i}.mp3")));
+        }
+        assert_eq!(history.len(), HISTORY_CAP);
+        assert_eq!(
+            history[0],
+            PathBuf::from(format!("/track{}.mp3", HISTORY_CAP + 9))
+        );
+    }
+
+    #[test]
+    fn toggle_favorite_adds_and_removes() {
+        let mut favorites = Vec::new();
+        let path = PathBuf::from("/a.mp3");
+        assert!(toggle_favorite(&mut favorites, &path));
+        assert_eq!(favorites, vec![path.clone()]);
+        assert!(!toggle_favorite(&mut favorites, &path));
+        assert!(favorites.is_empty());
     }
 }

@@ -15,6 +15,13 @@ use playback::{Playback, UpNext};
 
 use storage::LibraryData;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QuickView {
+    Favorites,
+    History,
+    RecentlyAdded,
+}
+
 /// In-memory draft while the metadata editor is open. Empty strings mean
 /// "clear this field"; a value means "override the file value in the library".
 #[derive(Clone, Default)]
@@ -57,8 +64,12 @@ pub struct LibraryApp {
     pub sort_ascending: bool,
     pub metadata_cache: HashMap<PathBuf, Option<media::metadata::TrackMetadata>>,
     pub overrides: HashMap<PathBuf, MetadataOverride>,
+    pub favorites: Vec<PathBuf>,
+    pub history: Vec<PathBuf>,
+    pub quick_view: Option<QuickView>,
     pub editing: Option<EditDraft>,
     pub status: Option<String>,
+    pub error: Option<String>,
     pub storage_error: Option<String>,
     pub dirty: bool,
 }
@@ -83,6 +94,8 @@ impl LibraryApp {
                     .into_iter()
                     .map(|o| (PathBuf::from(&o.path), o))
                     .collect();
+                app.favorites = data.favorites.into_iter().map(PathBuf::from).collect();
+                app.history = data.history.into_iter().map(PathBuf::from).collect();
                 app.sort_ascending = true;
             }
             Err(error) => {
@@ -198,7 +211,7 @@ impl LibraryApp {
         }
 
         if !errors.is_empty() {
-            self.status = Some(format!("Scan errors: {}", errors.join("; ")));
+            self.error = Some(format!("Scan errors: {}", errors.join("; ")));
         }
     }
 
@@ -218,6 +231,16 @@ impl LibraryApp {
         let mut ovr: Vec<MetadataOverride> = self.overrides.values().cloned().collect();
         ovr.sort_by(|a, b| a.path.cmp(&b.path));
         data.overrides = ovr;
+        data.favorites = self
+            .favorites
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        data.history = self
+            .history
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         match storage::save(&data) {
             Ok(()) => {
                 self.dirty = false;
@@ -274,7 +297,7 @@ impl LibraryApp {
                     self.status = Some(format!("Added {count} file(s) from folder."));
                 }
                 Err(error) => {
-                    self.status = Some(error);
+                    self.error = Some(error);
                 }
             }
         }
@@ -284,11 +307,13 @@ impl LibraryApp {
         let files = self.files_for_section(section);
         if let Some(path) = files.get(index).cloned() {
             if let Err(error) = self.playback.play_file(path.clone()) {
-                self.status = Some(error.to_string());
+                self.error = Some(error.to_string());
             } else {
-                self.queue.play_now(path);
+                self.queue.play_now(path.clone());
+                domain::push_history(&mut self.history, path);
                 self.dirty = true;
                 self.status = None;
+                self.error = None;
             }
         }
     }
@@ -300,11 +325,14 @@ impl LibraryApp {
             self.queue.previous()
         };
         if let Some(path) = path {
-            if let Err(error) = self.playback.play_file(path) {
-                self.status = Some(error.to_string());
+            if let Err(error) = self.playback.play_file(path.clone()) {
+                self.error = Some(error.to_string());
                 self.queue.set_current(None);
             } else {
+                domain::push_history(&mut self.history, path);
+                self.dirty = true;
                 self.status = None;
+                self.error = None;
             }
         }
     }
@@ -314,9 +342,32 @@ impl LibraryApp {
         ui.add_space(8.0);
 
         for section in LibrarySection::ALL {
-            let selected = self.selected_section == section;
+            let selected = self.quick_view.is_none()
+                && self.selected_playlist.is_none()
+                && self.selected_section == section;
             if ui.selectable_label(selected, section.label()).clicked() {
                 self.selected_section = section;
+                self.quick_view = None;
+                self.selected_playlist = None;
+                if self.playing_video.is_some() {
+                    self.video.stop();
+                    self.playing_video = None;
+                }
+            }
+        }
+
+        ui.add_space(16.0);
+        ui.label(egui::RichText::new("SHORTCUTS").small().weak());
+        ui.add_space(8.0);
+        for (view, label) in [
+            (QuickView::Favorites, "Favorites"),
+            (QuickView::History, "Play history"),
+            (QuickView::RecentlyAdded, "Recently added"),
+        ] {
+            let selected = self.quick_view == Some(view);
+            if ui.selectable_label(selected, label).clicked() {
+                self.quick_view = Some(view);
+                self.selected_playlist = None;
                 if self.playing_video.is_some() {
                     self.video.stop();
                     self.playing_video = None;
@@ -332,8 +383,9 @@ impl LibraryApp {
             ui.label(egui::RichText::new("No playlists yet").weak());
         } else {
             for (index, playlist) in self.playlists.clone().iter().enumerate() {
-                let selected = self.selected_playlist == Some(index);
+                let selected = self.quick_view.is_none() && self.selected_playlist == Some(index);
                 if ui.selectable_label(selected, &playlist.name).clicked() {
+                    self.quick_view = None;
                     self.selected_playlist = Some(index);
                     self.selected_section = LibrarySection::Music; // playlists hold music
                 }
@@ -345,6 +397,7 @@ impl LibraryApp {
                 name,
                 tracks: Vec::new(),
             });
+            self.quick_view = None;
             self.selected_playlist = Some(self.playlists.len() - 1);
             self.dirty = true;
         }
@@ -413,12 +466,22 @@ impl LibraryApp {
                 let mut ovr: Vec<MetadataOverride> = self.overrides.values().cloned().collect();
                 ovr.sort_by(|a, b| a.path.cmp(&b.path));
                 data.overrides = ovr;
+                data.favorites = self
+                    .favorites
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                data.history = self
+                    .history
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
                 match storage::backup(&data) {
                     Ok(path) => {
                         self.status = Some(format!("Backup saved to {}", path.display()));
                     }
                     Err(error) => {
-                        self.status = Some(error);
+                        self.error = Some(error);
                     }
                 }
             }
@@ -499,6 +562,21 @@ impl LibraryApp {
                 ui.push_id(path.as_os_str(), |ui| {
                     ui.horizontal(|ui| {
                         let ovr = self.overrides.get(path.as_path());
+                        if is_audio {
+                            let is_fav = self.favorites.contains(&path);
+                            if ui
+                                .button(if is_fav { "★" } else { "☆" })
+                                .on_hover_text(if is_fav {
+                                    "Remove from favorites"
+                                } else {
+                                    "Add to favorites"
+                                })
+                                .clicked()
+                            {
+                                domain::toggle_favorite(&mut self.favorites, &path);
+                                self.dirty = true;
+                            }
+                        }
                         let title = ovr.and_then(|o| o.title.clone()).unwrap_or_else(|| {
                             path.file_name()
                                 .and_then(|name| name.to_str())
@@ -533,9 +611,10 @@ impl LibraryApp {
                         if !is_audio && ui.button("Play").clicked() {
                             self.playing_video = Some(path.clone());
                             if let Err(error) = self.video.play_file(path.clone(), ui.ctx()) {
-                                self.status = Some(error);
+                                self.error = Some(error);
                                 self.playing_video = None;
                             } else {
+                                domain::push_history(&mut self.history, path.clone());
                                 self.dirty = true;
                             }
                         }
@@ -584,6 +663,130 @@ impl LibraryApp {
                     if self.editing.as_ref().is_some_and(|d| d.path == path) {
                         self.show_editor(ui);
                     }
+                    ui.separator();
+                });
+            }
+        });
+    }
+
+    fn show_quick_view(&mut self, ui: &mut egui::Ui, view: QuickView) {
+        // Build the candidate order for the view.
+        let mut paths: Vec<PathBuf> = match view {
+            QuickView::Favorites => self.favorites.clone(),
+            QuickView::History => self.history.clone(),
+            QuickView::RecentlyAdded => {
+                let mut files = self.music_files.clone();
+                files.sort_by(|a, b| {
+                    let ma = a.metadata().and_then(|m| m.modified()).ok();
+                    let mb = b.metadata().and_then(|m| m.modified()).ok();
+                    mb.cmp(&ma)
+                });
+                files
+            }
+        };
+        // Drop entries whose files are no longer in the library and apply search.
+        let all: Vec<PathBuf> = {
+            let mut v = self.music_files.clone();
+            v.extend(self.podcast_files.clone());
+            v.extend(self.movie_files.clone());
+            v.extend(self.tv_files.clone());
+            v
+        };
+        let query = self.search.trim().to_lowercase();
+        paths.retain(|p| {
+            let known = all.contains(p);
+            if !known {
+                return false;
+            }
+            if query.is_empty() {
+                return true;
+            }
+            let title = self
+                .overrides
+                .get(p)
+                .and_then(|o| o.title.clone())
+                .or_else(|| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.to_string())
+                })
+                .unwrap_or_default();
+            title.to_lowercase().contains(&query)
+                || p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&query)
+        });
+
+        match view {
+            QuickView::History => {
+                if ui.button("Clear history").clicked() {
+                    self.history.clear();
+                    self.dirty = true;
+                }
+                ui.add_space(8.0);
+            }
+            QuickView::Favorites => {}
+            QuickView::RecentlyAdded => {}
+        }
+
+        if paths.is_empty() {
+            let msg = match view {
+                QuickView::Favorites => "No favorites yet. Toggle the star next to a track.",
+                QuickView::History => "Nothing has been played yet.",
+                QuickView::RecentlyAdded => "No files to show.",
+            };
+            ui.label(msg);
+            return;
+        }
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for path in paths {
+                ui.push_id(path.as_os_str(), |ui| {
+                    ui.horizontal(|ui| {
+                        let is_fav = self.favorites.contains(&path);
+                        if ui
+                            .button(if is_fav { "★" } else { "☆" })
+                            .on_hover_text(if is_fav {
+                                "Remove from favorites"
+                            } else {
+                                "Add to favorites"
+                            })
+                            .clicked()
+                        {
+                            domain::toggle_favorite(&mut self.favorites, &path);
+                            self.dirty = true;
+                        }
+                        let title = self
+                            .overrides
+                            .get(&path)
+                            .and_then(|o| o.title.clone())
+                            .unwrap_or_else(|| {
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("Unknown file")
+                                    .to_string()
+                            });
+                        ui.label(title);
+                        if ui.button("Play").clicked() {
+                            if let Some(real_index) =
+                                self.music_files.iter().position(|p| p == &path)
+                            {
+                                self.play_track_for_section(LibrarySection::Music, real_index);
+                            } else if let Some(pod_index) =
+                                self.podcast_files.iter().position(|p| p == &path)
+                            {
+                                self.play_track_for_section(LibrarySection::Podcasts, pod_index);
+                            }
+                        }
+                        if view == QuickView::History && ui.button("Remove").clicked() {
+                            if let Some(pos) = self.history.iter().position(|p| p == &path) {
+                                self.history.remove(pos);
+                                self.dirty = true;
+                            }
+                        }
+                    });
                     ui.separator();
                 });
             }
@@ -793,20 +996,25 @@ impl LibraryApp {
         let current = self.playback.current_path().cloned();
         ui.horizontal(|ui| {
             ui.add_enabled_ui(current.is_some(), |ui| {
-                if ui.button("⏮").clicked() {
+                if ui.button("⏮").on_hover_text("Previous track").clicked() {
                     self.skip_track(false);
                 }
                 if ui
                     .button(if self.playback.paused() { "▶" } else { "⏸" })
+                    .on_hover_text(if self.playback.paused() {
+                        "Play"
+                    } else {
+                        "Pause"
+                    })
                     .clicked()
                 {
                     self.playback.toggle();
                 }
-                if ui.button("⏹").clicked() {
+                if ui.button("⏹").on_hover_text("Stop").clicked() {
                     self.playback.stop();
                     self.queue.set_current(None);
                 }
-                if ui.button("⏭").clicked() {
+                if ui.button("⏭").on_hover_text("Next track").clicked() {
                     self.skip_track(true);
                 }
             });
@@ -837,7 +1045,7 @@ impl LibraryApp {
                 if (response.drag_stopped() || response.clicked())
                     && let Err(error) = self.playback.seek(Duration::from_secs_f32(position))
                 {
-                    self.status = Some(error.to_string());
+                    self.error = Some(error.to_string());
                 }
                 ui.label(crate::domain::format_time(Duration::from_secs_f32(
                     position,
@@ -853,6 +1061,11 @@ impl LibraryApp {
             ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
         }
 
+        if self.show_queue {
+            if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.show_queue = false;
+            }
+        }
         if self.show_queue {
             let mut open = self.show_queue;
             egui::Window::new("Up Next")
@@ -904,7 +1117,7 @@ impl LibraryApp {
             return;
         };
         if let Err(error) = self.playback.play_file(path.clone()) {
-            self.status = Some(error.to_string());
+            self.error = Some(error.to_string());
         } else {
             self.queue.play_at(index);
             self.dirty = true;
@@ -1003,7 +1216,33 @@ impl eframe::App for LibraryApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::default().inner_margin(egui::Margin::same(28)))
             .show(ui, |ui| {
-                if let Some(index) = self.selected_playlist {
+                // Status and errors first, so they are not pushed below a
+                // scroll area that consumes the remaining height.
+                let status = self.status.clone();
+                let error = self.error.clone();
+                let storage_error = self.storage_error.clone();
+                if let Some(status) = status {
+                    ui.label(status);
+                    ui.add_space(8.0);
+                }
+                if let Some(error) = error {
+                    ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
+                    ui.add_space(8.0);
+                }
+                if let Some(error) = storage_error {
+                    ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
+                    ui.add_space(8.0);
+                }
+                if let Some(view) = self.quick_view {
+                    let label = match view {
+                        QuickView::Favorites => "Favorites",
+                        QuickView::History => "Play history",
+                        QuickView::RecentlyAdded => "Recently added",
+                    };
+                    ui.heading(label);
+                    ui.add_space(16.0);
+                    self.show_quick_view(ui, view);
+                } else if let Some(index) = self.selected_playlist {
                     if let Some(playlist) = self.playlists.get(index).cloned() {
                         ui.heading(&playlist.name);
                         ui.add_space(16.0);
@@ -1022,7 +1261,11 @@ impl eframe::App for LibraryApp {
 
                 if let Some(status) = &self.status {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(status).color(egui::Color32::LIGHT_RED));
+                    ui.label(status);
+                }
+                if let Some(error) = &self.error {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
                 }
                 if let Some(error) = &self.storage_error {
                     ui.add_space(8.0);
