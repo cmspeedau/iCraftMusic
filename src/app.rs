@@ -31,6 +31,7 @@ pub struct LibraryApp {
     pub playing_video: Option<PathBuf>,
     pub playlists: Vec<storage::Playlist>,
     pub selected_playlist: Option<usize>,
+    pub sort_ascending: bool,
     pub metadata_cache: HashMap<PathBuf, Option<media::metadata::TrackMetadata>>,
     pub status: Option<String>,
     pub storage_error: Option<String>,
@@ -52,11 +53,13 @@ impl LibraryApp {
                 }
                 app.scan_roots = scan_roots;
                 app.playlists = data.playlists;
+                app.sort_ascending = true;
             }
             Err(error) => {
                 app.storage_error = Some(error);
             }
         }
+        app.sort_ascending = true;
         app
     }
 
@@ -348,6 +351,16 @@ impl LibraryApp {
 
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{} files", files.len()));
+            if ui
+                .button(if self.sort_ascending {
+                    "Sort: A-Z"
+                } else {
+                    "Sort: Z-A"
+                })
+                .clicked()
+            {
+                self.sort_ascending = !self.sort_ascending;
+            }
             if ui.button("Add files…").clicked() {
                 self.add_files_to_section(section);
             }
@@ -386,7 +399,16 @@ impl LibraryApp {
             return;
         }
 
-        let visible = crate::domain::filter_tracks(&files, &self.search);
+        let mut visible = crate::domain::filter_tracks(&files, &self.search);
+        visible.sort_by(|a, b| {
+            let an = a.1.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let bn = b.1.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if self.sort_ascending {
+                an.to_lowercase().cmp(&bn.to_lowercase())
+            } else {
+                bn.to_lowercase().cmp(&an.to_lowercase())
+            }
+        });
 
         if visible.is_empty() {
             ui.label("No files match this search.");
