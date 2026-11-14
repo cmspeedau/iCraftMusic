@@ -508,7 +508,7 @@ impl LibraryApp {
                         let artist = ovr.and_then(|o| o.artist.clone());
                         if let Some(artist) = artist {
                             ui.label(title);
-                            ui.label(egui::RichText::new(format!("— {}", artist)).weak());
+                            ui.label(egui::RichText::new(format!("({})", artist)).weak());
                         } else {
                             ui.label(title);
                         }
