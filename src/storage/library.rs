@@ -8,6 +8,23 @@ pub struct Playlist {
     pub tracks: Vec<String>,
 }
 
+/// Library-only metadata that shadows the values read from a file. It is never
+/// written back to the media file; deleting an override restores the file value.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MetadataOverride {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct LibraryData {
     #[serde(default, alias = "tracks")]
@@ -24,6 +41,8 @@ pub struct LibraryData {
     pub scan_roots: Vec<String>,
     #[serde(default)]
     pub playlists: Vec<Playlist>,
+    #[serde(default)]
+    pub overrides: Vec<MetadataOverride>,
 }
 
 pub type Sections = (
@@ -70,6 +89,7 @@ impl LibraryData {
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
             playlists: Vec::new(),
+            overrides: Vec::new(),
         }
     }
 
@@ -133,7 +153,7 @@ pub fn backup(data: &LibraryData) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LibraryData, Playlist};
+    use super::{LibraryData, MetadataOverride, Playlist};
     use std::path::PathBuf;
 
     #[test]
@@ -179,6 +199,25 @@ mod tests {
         assert!(data.queue.is_empty());
     }
 
+    #[test]
+    fn round_trips_overrides() {
+        let mut data = LibraryData::default();
+        data.overrides.push(MetadataOverride {
+            path: "/music/a.mp3".to_string(),
+            title: Some("A".to_string()),
+            artist: None,
+            album: None,
+            genre: None,
+            year: Some(2024),
+        });
+        let json = serde_json::to_string(&data).unwrap();
+        let parsed: LibraryData = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.overrides.len(), 1);
+        assert_eq!(parsed.overrides[0].title.as_deref(), Some("A"));
+        assert_eq!(parsed.overrides[0].year, Some(2024));
+        // Empty overrides are omitted from serialization.
+        assert!(!json.contains("\"artist\""));
+    }
     #[test]
     fn round_trips_playlists() {
         let mut data = LibraryData::default();

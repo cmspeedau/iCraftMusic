@@ -1,3 +1,3 @@
 pub mod library;
 
-pub use library::{LibraryData, Playlist, backup, load, save};
+pub use library::{LibraryData, MetadataOverride, Playlist, backup, load, save};

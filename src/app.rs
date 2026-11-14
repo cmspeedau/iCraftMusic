@@ -6,12 +6,35 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use crate::domain;
 use crate::domain::LibrarySection;
 use crate::media;
 use crate::storage;
+use crate::storage::MetadataOverride;
 use playback::{Playback, UpNext};
 
 use storage::LibraryData;
+
+/// In-memory draft while the metadata editor is open. Empty strings mean
+/// "clear this field"; a value means "override the file value in the library".
+#[derive(Clone, Default)]
+pub struct EditDraft {
+    pub path: PathBuf,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub genre: String,
+    pub year: String,
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
 
 #[derive(Default)]
 pub struct LibraryApp {
@@ -33,6 +56,8 @@ pub struct LibraryApp {
     pub selected_playlist: Option<usize>,
     pub sort_ascending: bool,
     pub metadata_cache: HashMap<PathBuf, Option<media::metadata::TrackMetadata>>,
+    pub overrides: HashMap<PathBuf, MetadataOverride>,
+    pub editing: Option<EditDraft>,
     pub status: Option<String>,
     pub storage_error: Option<String>,
     pub dirty: bool,
@@ -53,6 +78,11 @@ impl LibraryApp {
                 }
                 app.scan_roots = scan_roots;
                 app.playlists = data.playlists;
+                app.overrides = data
+                    .overrides
+                    .into_iter()
+                    .map(|o| (PathBuf::from(&o.path), o))
+                    .collect();
                 app.sort_ascending = true;
             }
             Err(error) => {
@@ -185,6 +215,9 @@ impl LibraryApp {
             &self.scan_roots,
         );
         data.playlists = self.playlists.clone();
+        let mut ovr: Vec<MetadataOverride> = self.overrides.values().cloned().collect();
+        ovr.sort_by(|a, b| a.path.cmp(&b.path));
+        data.overrides = ovr;
         match storage::save(&data) {
             Ok(()) => {
                 self.dirty = false;
@@ -377,6 +410,9 @@ impl LibraryApp {
                     &self.scan_roots,
                 );
                 data.playlists = self.playlists.clone();
+                let mut ovr: Vec<MetadataOverride> = self.overrides.values().cloned().collect();
+                ovr.sort_by(|a, b| a.path.cmp(&b.path));
+                data.overrides = ovr;
                 match storage::backup(&data) {
                     Ok(path) => {
                         self.status = Some(format!("Backup saved to {}", path.display()));
@@ -399,14 +435,50 @@ impl LibraryApp {
             return;
         }
 
-        let mut visible = crate::domain::filter_tracks(&files, &self.search);
+        let title_of = |path: &PathBuf| -> String {
+            self.overrides
+                .get(path)
+                .and_then(|o| o.title.clone())
+                .unwrap_or_else(|| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Unknown file")
+                        .to_string()
+                })
+        };
+
+        let query = self.search.trim().to_lowercase();
+        // Filename matches via the domain helper, plus override-only matches.
+        let mut matched: Vec<(usize, PathBuf)> = domain::filter_tracks(&files, &self.search);
+        if !query.is_empty() {
+            let seen: std::collections::HashSet<usize> = matched.iter().map(|(i, _)| *i).collect();
+            for (i, path) in files.iter().enumerate() {
+                if seen.contains(&i) {
+                    continue;
+                }
+                let ovr = self.overrides.get(path.as_path());
+                let hit = ovr
+                    .and_then(|o| o.title.as_ref())
+                    .is_some_and(|t| t.to_lowercase().contains(&query))
+                    || ovr
+                        .and_then(|o| o.artist.as_ref())
+                        .is_some_and(|a| a.to_lowercase().contains(&query))
+                    || ovr
+                        .and_then(|o| o.album.as_ref())
+                        .is_some_and(|a| a.to_lowercase().contains(&query));
+                if hit {
+                    matched.push((i, path.clone()));
+                }
+            }
+        }
+        let mut visible = matched;
         visible.sort_by(|a, b| {
-            let an = a.1.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let bn = b.1.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let at = title_of(&a.1).to_lowercase();
+            let bt = title_of(&b.1).to_lowercase();
             if self.sort_ascending {
-                an.to_lowercase().cmp(&bn.to_lowercase())
+                at.cmp(&bt)
             } else {
-                bn.to_lowercase().cmp(&an.to_lowercase())
+                bt.cmp(&at)
             }
         });
 
@@ -426,11 +498,20 @@ impl LibraryApp {
 
                 ui.push_id(path.as_os_str(), |ui| {
                     ui.horizontal(|ui| {
-                        let title = path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("Unknown file");
-                        ui.label(title);
+                        let ovr = self.overrides.get(path.as_path());
+                        let title = ovr.and_then(|o| o.title.clone()).unwrap_or_else(|| {
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("Unknown file")
+                                .to_string()
+                        });
+                        let artist = ovr.and_then(|o| o.artist.clone());
+                        if let Some(artist) = artist {
+                            ui.label(title);
+                            ui.label(egui::RichText::new(format!("— {}", artist)).weak());
+                        } else {
+                            ui.label(title);
+                        }
                         if let Some(meta) = &cached {
                             if let Some(duration) = meta.duration {
                                 ui.label(
@@ -474,11 +555,101 @@ impl LibraryApp {
                                 }
                             }
                         }
+                        if ui
+                            .button(if self.editing.as_ref().is_some_and(|d| d.path == path) {
+                                "Close edit"
+                            } else {
+                                "Edit"
+                            })
+                            .clicked()
+                        {
+                            if self.editing.as_ref().is_some_and(|d| d.path == path) {
+                                self.editing = None;
+                            } else {
+                                let ovr = self.overrides.get(path.as_path());
+                                self.editing = Some(EditDraft {
+                                    path: path.clone(),
+                                    title: ovr.and_then(|o| o.title.clone()).unwrap_or_default(),
+                                    artist: ovr.and_then(|o| o.artist.clone()).unwrap_or_default(),
+                                    album: ovr.and_then(|o| o.album.clone()).unwrap_or_default(),
+                                    genre: ovr.and_then(|o| o.genre.clone()).unwrap_or_default(),
+                                    year: ovr
+                                        .and_then(|o| o.year)
+                                        .map(|y| y.to_string())
+                                        .unwrap_or_default(),
+                                });
+                            }
+                        }
                     });
+                    if self.editing.as_ref().is_some_and(|d| d.path == path) {
+                        self.show_editor(ui);
+                    }
                     ui.separator();
                 });
             }
         });
+    }
+
+    fn show_editor(&mut self, ui: &mut egui::Ui) {
+        let mut d = self.editing.clone().unwrap_or_default();
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Library metadata (this file is not modified)")
+                        .italics()
+                        .weak(),
+                );
+                ui.add_space(6.0);
+                let field = |ui: &mut egui::Ui, label: &str, value: &mut String, width: f32| {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        ui.add(egui::TextEdit::singleline(value).desired_width(width));
+                    });
+                };
+                field(ui, "Title", &mut d.title, 240.0);
+                field(ui, "Artist", &mut d.artist, 240.0);
+                field(ui, "Album", &mut d.album, 240.0);
+                field(ui, "Genre", &mut d.genre, 240.0);
+                field(ui, "Year", &mut d.year, 80.0);
+
+                ui.add_space(8.0);
+                let mut apply = false;
+                let mut cancel = false;
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if apply {
+                    let ovr = MetadataOverride {
+                        path: d.path.to_string_lossy().into_owned(),
+                        title: non_empty(&d.title),
+                        artist: non_empty(&d.artist),
+                        album: non_empty(&d.album),
+                        genre: non_empty(&d.genre),
+                        year: d.year.trim().parse::<u32>().ok(),
+                    };
+                    if ovr.title.is_none()
+                        && ovr.artist.is_none()
+                        && ovr.album.is_none()
+                        && ovr.genre.is_none()
+                        && ovr.year.is_none()
+                    {
+                        self.overrides.remove(&d.path);
+                    } else {
+                        self.overrides.insert(d.path.clone(), ovr);
+                    }
+                    self.dirty = true;
+                } else if cancel {
+                    self.editing = None;
+                    return;
+                }
+            });
+        self.editing = Some(d);
     }
 
     fn show_video_surface(&mut self, ui: &mut egui::Ui) {
