@@ -332,19 +332,24 @@ impl LibraryApp {
     }
 
     /// Seek to a saved position if there is a meaningful one to resume from.
-    fn resume_position(&mut self, path: &PathBuf) {
+    /// Returns true when playback was moved to the saved position.
+    fn resume_position(&mut self, path: &PathBuf) -> bool {
         let Some(saved) = self.positions.get(path).copied() else {
-            return;
+            return false;
         };
         if saved <= Duration::from_secs(3) {
-            return;
+            return false;
         }
         if let Some(duration) = self.playback.duration() {
             if saved >= duration.saturating_sub(Duration::from_secs(5)) {
-                return; // near the end, start fresh
+                return false; // near the end, start fresh
             }
         }
-        let _ = self.playback.seek(saved);
+        if self.playback.seek(saved).is_ok() {
+            self.status = Some(format!("Resumed at {}", domain::format_time(saved)));
+            return true;
+        }
+        false
     }
 
     fn play_track_for_section(&mut self, section: LibrarySection, index: usize) {
@@ -354,12 +359,12 @@ impl LibraryApp {
             if let Err(error) = self.playback.play_file(path.clone()) {
                 self.error = Some(error.to_string());
             } else {
+                self.status = None;
+                self.error = None;
                 self.resume_position(&path);
                 self.queue.play_now(path.clone());
                 domain::push_history(&mut self.history, path);
                 self.dirty = true;
-                self.status = None;
-                self.error = None;
             }
         }
     }
@@ -376,11 +381,11 @@ impl LibraryApp {
                 self.error = Some(error.to_string());
                 self.queue.set_current(None);
             } else {
+                self.status = None;
+                self.error = None;
                 self.resume_position(&path);
                 domain::push_history(&mut self.history, path);
                 self.dirty = true;
-                self.status = None;
-                self.error = None;
             }
         }
     }
@@ -1178,10 +1183,10 @@ impl LibraryApp {
         if let Err(error) = self.playback.play_file(path.clone()) {
             self.error = Some(error.to_string());
         } else {
+            self.status = None;
             self.resume_position(&path);
             self.queue.play_at(index);
             self.dirty = true;
-            self.status = None;
         }
     }
 }
