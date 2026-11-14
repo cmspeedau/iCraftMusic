@@ -75,7 +75,7 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 - [ ] Provide queue, playback controls, and useful library views.
   - Session-only playback controls and a basic music list are implemented; video views, richer library views, and persistence are still outstanding.
 - [ ] Add an **Up Next** queue so users can manage upcoming playback independently of saved playlists.
-  - A session-only queue drawer supports enqueueing selected music, play-now, reorder, remove, clear, previous/next history, and advancing when a track ends. It is independent of playlists but is not saved between runs.
+  - A queue drawer supports enqueueing selected music, play-now, reorder, remove, clear, previous/next history, and advancing when a track ends. The pending queue is persisted to `library.json` and restored on startup. It is independent of playlists.
 - [x] Track favorites/ratings and play history, with clear controls for viewing and clearing history.
   - Favorite tracks can be toggled (star) from the library and quick views and are persisted. Every successful audio or video playback records the track in play history (most-recent first, deduplicated, capped at 200). The History shortcut lists plays and offers "Clear history" and per-item "Remove". Ratings are not implemented; there is no rating data model.
 - [x] Add useful shortcuts such as Recently Added and Continue Listening/Watching, where playback progress is supported.
