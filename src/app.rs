@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -29,6 +29,7 @@ pub struct LibraryApp {
     pub playback: Playback,
     pub video: crate::video::VideoPlayer,
     pub playing_video: Option<PathBuf>,
+    pub metadata_cache: HashMap<PathBuf, Option<media::metadata::TrackMetadata>>,
     pub status: Option<String>,
     pub storage_error: Option<String>,
     pub dirty: bool,
@@ -373,6 +374,13 @@ impl LibraryApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (_index, path) in visible {
+                // Lazily read and cache metadata so the UI stays responsive.
+                if !self.metadata_cache.contains_key(&path) {
+                    let meta = media::metadata::read_metadata(&path).ok();
+                    self.metadata_cache.insert(path.clone(), meta);
+                }
+                let cached = self.metadata_cache.get(&path).cloned().flatten();
+
                 ui.push_id(path.as_os_str(), |ui| {
                     ui.horizontal(|ui| {
                         let title = path
@@ -380,6 +388,18 @@ impl LibraryApp {
                             .and_then(|name| name.to_str())
                             .unwrap_or("Unknown file");
                         ui.label(title);
+                        if let Some(meta) = &cached {
+                            if let Some(duration) = meta.duration {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "({})",
+                                        crate::domain::format_time(duration)
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                        }
                         if is_audio
                             && ui.button("Play now").clicked()
                             && let Some(real_index) = files.iter().position(|p| p == &path)
