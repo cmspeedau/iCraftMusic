@@ -92,7 +92,64 @@ mod tests {
         let path = dir.join("test_not_audio.txt");
         std::fs::write(&path, "this is not audio").unwrap();
         let result = super::read_metadata(&path);
-        assert!(result.is_err());
         let _ = std::fs::remove_file(&path);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn read_metadata_reads_wav_duration() {
+        use std::io::Write;
+        let dir = std::env::temp_dir();
+        let path = dir.join("test_tone.wav");
+        let sample_rate: u32 = 8000;
+        let num_samples: u32 = sample_rate; // 1 second
+        let bits_per_sample: u16 = 16;
+        let num_channels: u16 = 1;
+        let byte_rate = sample_rate * num_channels as u32 * bits_per_sample as u32 / 8;
+        let block_align = num_channels * bits_per_sample / 8;
+        let data_size = num_samples * num_channels as u32 * bits_per_sample as u32 / 8;
+
+        let mut file = std::fs::File::create(&path).unwrap();
+        // RIFF header
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&(36 + data_size).to_le_bytes()).unwrap();
+        file.write_all(b"WAVE").unwrap();
+        file.write_all(b"fmt ").unwrap();
+        file.write_all(&16u32.to_le_bytes()).unwrap();
+        file.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+        file.write_all(&num_channels.to_le_bytes()).unwrap();
+        file.write_all(&sample_rate.to_le_bytes()).unwrap();
+        file.write_all(&byte_rate.to_le_bytes()).unwrap();
+        file.write_all(&block_align.to_le_bytes()).unwrap();
+        file.write_all(&bits_per_sample.to_le_bytes()).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&data_size.to_le_bytes()).unwrap();
+        // silence samples
+        file.write_all(&vec![0u8; data_size as usize]).unwrap();
+        file.flush().unwrap();
+
+        let result = super::read_metadata(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_ok(), "read_metadata failed: {:?}", result.err());
+        let meta = result.unwrap();
+        assert_eq!(meta.sample_rate, Some(sample_rate));
+        assert_eq!(meta.channels, Some(num_channels));
+        // duration should be approximately 1 second
+        let dur = meta.duration.unwrap();
+        assert!(
+            dur.as_secs_f64() > 0.9 && dur.as_secs_f64() < 1.1,
+            "duration was {:?}",
+            dur
+        );
+    }
+
+    #[test]
+    fn read_metadata_fails_for_empty_file() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("test_empty.wav");
+        std::fs::write(&path, b"").unwrap();
+        let result = super::read_metadata(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_err());
     }
 }
