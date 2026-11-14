@@ -2,6 +2,12 @@ use std::{fs, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Playlist {
+    pub name: String,
+    pub tracks: Vec<String>,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct LibraryData {
     #[serde(default, alias = "tracks")]
@@ -16,6 +22,8 @@ pub struct LibraryData {
     pub queue: Vec<String>,
     #[serde(default)]
     pub scan_roots: Vec<String>,
+    #[serde(default)]
+    pub playlists: Vec<Playlist>,
 }
 
 pub type Sections = (
@@ -61,6 +69,7 @@ impl LibraryData {
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
+            playlists: Vec::new(),
         }
     }
 

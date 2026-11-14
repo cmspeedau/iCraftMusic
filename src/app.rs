@@ -29,6 +29,8 @@ pub struct LibraryApp {
     pub playback: Playback,
     pub video: crate::video::VideoPlayer,
     pub playing_video: Option<PathBuf>,
+    pub playlists: Vec<storage::Playlist>,
+    pub selected_playlist: Option<usize>,
     pub metadata_cache: HashMap<PathBuf, Option<media::metadata::TrackMetadata>>,
     pub status: Option<String>,
     pub storage_error: Option<String>,
@@ -49,6 +51,7 @@ impl LibraryApp {
                     app.queue.enqueue(path);
                 }
                 app.scan_roots = scan_roots;
+                app.playlists = data.playlists;
             }
             Err(error) => {
                 app.storage_error = Some(error);
@@ -170,7 +173,7 @@ impl LibraryApp {
         if !self.dirty {
             return;
         }
-        let data = LibraryData::from_sections(
+        let mut data = LibraryData::from_sections(
             &self.music_files,
             &self.movie_files,
             &self.tv_files,
@@ -178,6 +181,7 @@ impl LibraryApp {
             self.queue.pending(),
             &self.scan_roots,
         );
+        data.playlists = self.playlists.clone();
         match storage::save(&data) {
             Ok(()) => {
                 self.dirty = false;
@@ -285,13 +289,29 @@ impl LibraryApp {
         }
 
         ui.add_space(24.0);
-        ui.label(
-            egui::RichText::new("PLAYLISTS & COLLECTIONS")
-                .small()
-                .weak(),
-        );
+        ui.label(egui::RichText::new("PLAYLISTS").small().weak());
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("No playlists yet").weak());
+
+        if self.playlists.is_empty() {
+            ui.label(egui::RichText::new("No playlists yet").weak());
+        } else {
+            for (index, playlist) in self.playlists.clone().iter().enumerate() {
+                let selected = self.selected_playlist == Some(index);
+                if ui.selectable_label(selected, &playlist.name).clicked() {
+                    self.selected_playlist = Some(index);
+                    self.selected_section = LibrarySection::Music; // playlists hold music
+                }
+            }
+        }
+        if ui.button("New playlist").clicked() {
+            let name = format!("Playlist {}", self.playlists.len() + 1);
+            self.playlists.push(storage::Playlist {
+                name,
+                tracks: Vec::new(),
+            });
+            self.selected_playlist = Some(self.playlists.len() - 1);
+            self.dirty = true;
+        }
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.separator();
@@ -335,7 +355,7 @@ impl LibraryApp {
                 self.add_folder_to_section(section);
             }
             if section == LibrarySection::Music && ui.button("Backup library…").clicked() {
-                let data = LibraryData::from_sections(
+                let mut data = LibraryData::from_sections(
                     &self.music_files,
                     &self.movie_files,
                     &self.tv_files,
@@ -343,6 +363,7 @@ impl LibraryApp {
                     self.queue.pending(),
                     &self.scan_roots,
                 );
+                data.playlists = self.playlists.clone();
                 match storage::backup(&data) {
                     Ok(path) => {
                         self.status = Some(format!("Backup saved to {}", path.display()));
@@ -418,6 +439,18 @@ impl LibraryApp {
                         if is_audio && ui.button("Add to Up Next").clicked() {
                             self.queue.enqueue(path.clone());
                             self.dirty = true;
+                        }
+                        if is_audio
+                            && !self.playlists.is_empty()
+                            && ui.button("Add to playlist").clicked()
+                        {
+                            let target = self.selected_playlist.unwrap_or(0);
+                            if let Some(pl) = self.playlists.get_mut(target) {
+                                if !pl.tracks.contains(&path.to_string_lossy().into_owned()) {
+                                    pl.tracks.push(path.to_string_lossy().into_owned());
+                                    self.dirty = true;
+                                }
+                            }
                         }
                     });
                     ui.separator();
@@ -519,6 +552,48 @@ impl LibraryApp {
                 .weak(),
             );
         }
+    }
+
+    fn show_playlist(&mut self, ui: &mut egui::Ui, index: usize, playlist: &storage::Playlist) {
+        if ui.button("Delete playlist").clicked() {
+            self.playlists.remove(index);
+            self.selected_playlist = None;
+            self.dirty = true;
+            return;
+        }
+        ui.add_space(8.0);
+        if playlist.tracks.is_empty() {
+            ui.label("This playlist is empty. Add tracks from Music.");
+            return;
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (i, track) in playlist.tracks.clone().iter().enumerate() {
+                let path = PathBuf::from(track);
+                ui.push_id(track.as_str(), |ui| {
+                    ui.horizontal(|ui| {
+                        let title = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("Unknown file");
+                        ui.label(title);
+                        if ui.button("Play").clicked() {
+                            if let Some(real_index) =
+                                self.music_files.iter().position(|p| p == &path)
+                            {
+                                self.play_track_for_section(LibrarySection::Music, real_index);
+                            }
+                        }
+                        if ui.button("Remove").clicked() {
+                            if let Some(pl) = self.playlists.get_mut(index) {
+                                pl.tracks.remove(i);
+                                self.dirty = true;
+                            }
+                        }
+                    });
+                    ui.separator();
+                });
+            }
+        });
     }
 
     fn show_player_controls(&mut self, ui: &mut egui::Ui) {
@@ -735,10 +810,22 @@ impl eframe::App for LibraryApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::default().inner_margin(egui::Margin::same(28)))
             .show(ui, |ui| {
-                ui.heading(self.selected_section.label());
-                ui.add_space(16.0);
-
-                self.show_media_section(ui, self.selected_section);
+                if let Some(index) = self.selected_playlist {
+                    if let Some(playlist) = self.playlists.get(index).cloned() {
+                        ui.heading(&playlist.name);
+                        ui.add_space(16.0);
+                        self.show_playlist(ui, index, &playlist);
+                    } else {
+                        self.selected_playlist = None;
+                        ui.heading(self.selected_section.label());
+                        ui.add_space(16.0);
+                        self.show_media_section(ui, self.selected_section);
+                    }
+                } else {
+                    ui.heading(self.selected_section.label());
+                    ui.add_space(16.0);
+                    self.show_media_section(ui, self.selected_section);
+                }
 
                 if let Some(status) = &self.status {
                     ui.add_space(8.0);
