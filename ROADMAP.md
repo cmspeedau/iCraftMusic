@@ -82,6 +82,7 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
   - Sidebar shortcuts for Favorites, Play history, and Recently added (music sorted by file modification time). Continue Listening is implemented for audio: the saved position for a track is restored on the next play (near the start or the end it plays from the beginning) and cleared when the track finishes, with a "Resumed at M:SS" status. Continue Watching is not implemented because video does not yet report playback position.
 - [ ] Add an optional **Cover Flow** album-browsing view, with artwork navigation, keyboard support, and a useful fallback for albums without artwork.
 - [ ] Improve accessibility, keyboard navigation, localization readiness, and empty/error states.
+  - Localization readiness: user-facing strings now route through `src/l10n.rs` (section names, empty states, nav headers, primary buttons) with English as the fallback and an unknown-key passthrough so missing strings are visible, not blank. Accessibility: transport controls have hover tooltips, and Escape closes the Up Next window. Error and success messaging is separated (neutral status vs. red error) and rendered above the scroll area so it is never pushed off-screen. Remaining: OS locale detection, a language picker, a full keyboard-shortcut map, and a screen-reader pass.
 - [ ] Validate performance with large libraries and improve indexing/search as needed.
 - [ ] Document supported formats, known limitations, and troubleshooting.
 
