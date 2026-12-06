@@ -79,6 +79,8 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
         (_, "artist.album_count") => "{} albums",
 
         (_, "hint.group_by") => "Choose how this section is grouped",
+        (_, "hint.add_favorite") => "Add to favorites",
+        (_, "hint.remove_favorite") => "Remove from favorites",
         (_, "hint.open_album") => "Open this album",
         (_, "hint.open_artist") => "Show this artist's albums and tracks",
         (_, "hint.play_album") => "Play the album from its first track",

@@ -9,7 +9,7 @@ use eframe::egui;
 use crate::domain;
 use crate::domain::LibrarySection;
 use crate::l10n::{self, Locale};
-use crate::library_index::{AlbumGroup, AlbumKey, ArtistGroup, ArtistKey, LibraryIndex};
+use crate::library_index::{AlbumGroup, AlbumKey, ArtistGroup, ArtistKey, IndexRow, LibraryIndex};
 use crate::media;
 use crate::media::artwork::ArtSource;
 use crate::storage;
@@ -17,6 +17,35 @@ use crate::storage::{MetadataOverride, PositionEntry};
 use playback::{Playback, UpNext};
 
 use storage::LibraryData;
+
+/// A fixed-position cell inside a list row.
+fn fixed_cell(x: f32, y: f32, width: f32, height: f32) -> egui::Rect {
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width.max(0.0), height))
+}
+
+/// Text in a cell, vertically centred and truncated instead of overflowing.
+fn text_cell(
+    ui: &mut egui::Ui,
+    cell: egui::Rect,
+    text: impl Into<egui::WidgetText>,
+    right: bool,
+    clickable: bool,
+) -> egui::Response {
+    let layout = if right {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    let sense = if clickable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    ui.scope_builder(egui::UiBuilder::new().max_rect(cell).layout(layout), |ui| {
+        ui.add(egui::Label::new(text).truncate().sense(sense))
+    })
+    .inner
+}
 
 /// How often finished metadata reads are folded into the lists. Each fold re-sorts the
 /// visible rows, so draining every frame would cost more than the reads themselves.
@@ -143,6 +172,15 @@ pub struct LibraryApp {
 impl LibraryApp {
     pub fn load() -> Self {
         let mut app = Self::default();
+        // Verification hook: starts the music section in a chosen view so a screenshot
+        // run can reach the grouped views, which need a click otherwise.
+        if let Ok(view) = std::env::var("ICRAFTMUSIC_VIEW") {
+            app.music_view = match view.to_lowercase().as_str() {
+                "albums" => MusicView::Albums,
+                "artists" => MusicView::Artists,
+                _ => MusicView::Tracks,
+            };
+        }
         match storage::load() {
             Ok(data) => {
                 let (music, movies, tv, podcasts, queue_paths, scan_roots) = data.to_sections();
@@ -288,9 +326,13 @@ impl LibraryApp {
             .metadata_worker
             .as_ref()
             .is_some_and(|worker| worker.is_finished());
-        let (results, finished, indexed) = {
+        let (results, finished, indexed, clean) = {
             let mut shared = self.metadata_index.lock().unwrap();
-            let finished = worker_stopped || !shared.running;
+            // The worker clears `running` only after reading every file, so a finished
+            // thread that left it set is the failure case. A normal finish also shows as
+            // a finished thread, and must not be reported as a stall.
+            let clean = !shared.running;
+            let finished = worker_stopped || clean;
             let due = self
                 .last_metadata_drain
                 .is_none_or(|at| at.elapsed() >= METADATA_DRAIN_INTERVAL);
@@ -301,6 +343,7 @@ impl LibraryApp {
                 std::mem::take(&mut shared.results),
                 finished,
                 shared.indexed,
+                clean,
             )
         };
         self.last_metadata_drain = Some(Instant::now());
@@ -317,7 +360,7 @@ impl LibraryApp {
         if finished {
             self.metadata_indexing = false;
             self.metadata_worker = None;
-            if worker_stopped {
+            if !clean {
                 // The worker ended without reading every file, so starting another pass
                 // would only spin. Report it instead of leaving search quietly short.
                 self.metadata_index_stalled = true;
@@ -867,112 +910,227 @@ impl LibraryApp {
         source: RowSource,
         total_rows: usize,
     ) {
-        let row_height = ui.spacing().interact_size.y;
+        // A row a little taller than its buttons keeps them off the divider.
+        let row_height = ui.spacing().interact_size.y + 8.0;
         let row_step = row_height + ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical().show_rows(ui, row_height, total_rows, |ui, range| {
             for position in range {
-                let top = ui.cursor().min.y;
                 let index = match source {
                     RowSource::Flat => self.index.view()[position],
                     RowSource::Album => self.index.album_rows()[position],
                 };
+                let rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(ui.available_width(), row_step),
+                );
                 if let Some(row) = self.index.row(index).cloned() {
-                    let editing_this = self
-                        .editing
-                        .as_ref()
-                        .is_some_and(|draft| draft.path == row.path);
-                    ui.push_id(row.path.as_os_str(), |ui| {
-                        ui.horizontal(|ui| {
-                            if is_audio {
-                                let is_fav = self.favorites.contains(&row.path);
-                                if ui
-                                    .button(if is_fav { "★" } else { "☆" })
-                                    .on_hover_text(if is_fav {
-                                        "Remove from favorites"
-                                    } else {
-                                        "Add to favorites"
-                                    })
-                                    .clicked()
-                                {
-                                    domain::toggle_favorite(&mut self.favorites, &row.path);
-                                    self.dirty = true;
-                                }
-                            }
-                            ui.label(&row.title);
-                            if let Some(artist) = &row.artist {
-                                ui.label(egui::RichText::new(format!("({})", artist)).weak());
-                            }
-                            if let Some(duration) = self.cached_duration(&row.path) {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "({})",
-                                        domain::format_time(duration)
-                                    ))
-                                    .small()
-                                    .weak(),
-                                );
-                            }
-                            if is_audio && ui.button(self.tr("button.play_now")).clicked() {
-                                // Row numbers match the section's own file order.
-                                self.play_track_for_section(section, index);
-                            }
-                            if !is_audio && ui.button(self.tr("button.play")).clicked() {
-                                self.playing_video = Some(row.path.clone());
-                                if let Err(error) = self.video.play_file(row.path.clone(), ui.ctx())
-                                {
-                                    self.error = Some(error);
-                                    self.playing_video = None;
-                                } else {
-                                    domain::push_history(&mut self.history, row.path.clone());
-                                    self.dirty = true;
-                                }
-                            }
-                            if is_audio && ui.button(self.tr("button.add_to_up_next")).clicked() {
-                                self.queue.enqueue(row.path.clone());
-                                self.dirty = true;
-                            }
-                            if is_audio
-                                && !self.playlists.is_empty()
-                                && ui.button(self.tr("button.add_to_playlist")).clicked()
-                            {
-                                let target = self.selected_playlist.unwrap_or(0);
-                                if let Some(playlist) = self.playlists.get_mut(target) {
-                                    let track = row.path.to_string_lossy().into_owned();
-                                    if !playlist.tracks.contains(&track) {
-                                        playlist.tracks.push(track);
-                                        self.dirty = true;
-                                    }
-                                }
-                            }
-                            let edit_label = if editing_this {
-                                self.tr("button.close_edit")
-                            } else {
-                                self.tr("button.edit")
-                            };
-                            if ui.button(edit_label).clicked() {
-                                self.editing = if editing_this {
-                                    None
-                                } else {
-                                    Some(self.edit_draft_for(&row.path))
-                                };
-                            }
-                        });
-                    });
+                    self.show_track_row(ui, rect, section, is_audio, index, &row);
                 }
-                // Virtualized rows must stay on a fixed grid, so the metadata
-                // editor is shown under the list instead of inside a row, and the
-                // row divider is painted rather than laid out.
-                let used = ui.cursor().min.y - top;
-                if used < row_step {
-                    ui.add_space(row_step - used);
-                }
+                // A virtualized viewport maps scroll position to row numbers, so every
+                // row must advance by exactly the same amount. Flowing layouts cannot
+                // promise that; advancing past a fixed rect can.
+                ui.advance_cursor_after_rect(rect);
                 ui.painter().hline(
-                    ui.max_rect().x_range(),
-                    top + row_height,
+                    rect.x_range(),
+                    rect.min.y + row_height,
                     (1.0, egui::Color32::GRAY.linear_multiply(0.25)),
                 );
             }
         });
+    }
+
+    /// One track row, laid out in fixed columns so the buttons and metadata line up
+    /// between rows. Narrow widths drop the secondary columns rather than overlap them.
+    fn show_track_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        section: LibrarySection,
+        is_audio: bool,
+        index: usize,
+        row: &IndexRow,
+    ) {
+        let gap = ui.spacing().item_spacing.x;
+        // Buttons keep their normal height and sit centred in the taller row.
+        let height = ui.spacing().interact_size.y;
+        let top = rect.min.y + (rect.height() - ui.spacing().item_spacing.y - height) * 0.5;
+        let wide = rect.width() >= 640.0;
+        let star_w = if is_audio { 34.0 } else { 0.0 };
+        let edit_w = if wide { 64.0 } else { 52.0 };
+        let queue_w = if wide { 118.0 } else { 34.0 };
+        let play_w = if wide { 88.0 } else { 56.0 };
+        let playlist_w = if wide && !self.playlists.is_empty() && is_audio {
+            128.0
+        } else {
+            0.0
+        };
+
+        let editing_this = self
+            .editing
+            .as_ref()
+            .is_some_and(|draft| draft.path == row.path);
+        let duration = self.cached_duration(&row.path);
+        let title = row.title.clone();
+        let artist = row.artist.clone();
+        let path = row.path.clone();
+        let is_favorite = self.favorites.contains(&path);
+
+        ui.push_id(path.as_os_str(), |ui| {
+            let right = rect.max.x - 4.0;
+            let edit = fixed_cell(right - edit_w, top, edit_w, height);
+            let queue = fixed_cell(edit.min.x - gap - queue_w, top, queue_w, height);
+            let playlist = fixed_cell(queue.min.x - gap - playlist_w, top, playlist_w, height);
+            let play = fixed_cell(
+                playlist.min.x - if playlist_w > 0.0 { gap } else { 0.0 } - play_w,
+                top,
+                play_w,
+                height,
+            );
+
+            if is_audio {
+                let label = if is_favorite { "★" } else { "☆" };
+                let tip = if is_favorite {
+                    self.tr("hint.remove_favorite")
+                } else {
+                    self.tr("hint.add_favorite")
+                };
+                if ui
+                    .put(
+                        fixed_cell(rect.min.x + 4.0, top, star_w, height),
+                        egui::Button::new(label).min_size(egui::vec2(star_w, height)),
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    domain::toggle_favorite(&mut self.favorites, &path);
+                    self.dirty = true;
+                }
+            }
+
+            let mut text_right = play.min.x - gap;
+            if wide {
+                if let Some(duration) = duration {
+                    let cell = fixed_cell(text_right - 58.0, top, 58.0, height);
+                    text_cell(
+                        ui,
+                        cell,
+                        egui::RichText::new(domain::format_time(duration))
+                            .small()
+                            .weak(),
+                        true,
+                        false,
+                    );
+                    text_right = cell.min.x - gap;
+                }
+                if let Some(artist) = &artist {
+                    let cell = fixed_cell(text_right - 170.0, top, 170.0, height);
+                    text_cell(
+                        ui,
+                        cell,
+                        egui::RichText::new(artist.as_str()).weak(),
+                        false,
+                        false,
+                    );
+                    text_right = cell.min.x - gap;
+                }
+            }
+            let left = rect.min.x + 4.0 + star_w + gap;
+            text_cell(
+                ui,
+                egui::Rect::from_min_size(
+                    egui::pos2(left, top),
+                    egui::vec2((text_right - gap - left).max(40.0), height),
+                ),
+                title.as_str(),
+                false,
+                false,
+            );
+
+            if ui
+                .put(
+                    play,
+                    egui::Button::new(if wide {
+                        self.tr("button.play_now")
+                    } else {
+                        self.tr("button.play")
+                    })
+                    .min_size(play.size()),
+                )
+                .clicked()
+            {
+                if is_audio {
+                    // Row numbers match the section's own file order.
+                    self.play_track_for_section(section, index);
+                } else {
+                    self.play_video(&path, ui.ctx());
+                }
+            }
+
+            if is_audio
+                && ui
+                    .put(
+                        queue,
+                        egui::Button::new(if wide {
+                            self.tr("button.add_to_up_next")
+                        } else {
+                            "+"
+                        })
+                        .min_size(queue.size()),
+                    )
+                    .on_hover_text(self.tr("button.add_to_up_next"))
+                    .clicked()
+            {
+                self.queue.enqueue(path.clone());
+                self.dirty = true;
+            }
+
+            if playlist_w > 0.0
+                && ui
+                    .put(
+                        playlist,
+                        egui::Button::new(self.tr("button.add_to_playlist"))
+                            .min_size(playlist.size()),
+                    )
+                    .clicked()
+            {
+                let target = self.selected_playlist.unwrap_or(0);
+                if let Some(list) = self.playlists.get_mut(target) {
+                    let track = path.to_string_lossy().into_owned();
+                    if !list.tracks.contains(&track) {
+                        list.tracks.push(track);
+                        self.dirty = true;
+                    }
+                }
+            }
+
+            let edit_label = if editing_this {
+                self.tr("button.close_edit")
+            } else {
+                self.tr("button.edit")
+            };
+            if ui
+                .put(edit, egui::Button::new(edit_label).min_size(edit.size()))
+                .clicked()
+            {
+                self.editing = if editing_this {
+                    None
+                } else {
+                    Some(self.edit_draft_for(&path))
+                };
+            }
+        });
+    }
+
+    /// Start a video in the embedded player and record the play.
+    fn play_video(&mut self, path: &Path, ctx: &egui::Context) {
+        self.playing_video = Some(path.to_path_buf());
+        if let Err(error) = self.video.play_file(path.to_path_buf(), ctx) {
+            self.error = Some(error);
+            self.playing_video = None;
+        } else {
+            domain::push_history(&mut self.history, path.to_path_buf());
+            self.dirty = true;
+        }
     }
 
     /// The music section grouped by album, with a drill-in to one album's tracks.
@@ -1026,17 +1184,17 @@ impl LibraryApp {
         let row_step = row_height + ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical().show_rows(ui, row_height, total, |ui, range| {
             for position in range {
-                let top = ui.cursor().min.y;
+                let rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(ui.available_width(), row_step),
+                );
                 if let Some(group) = self.index.artist_at(position).cloned() {
-                    self.show_artist_row(ui, &group);
+                    self.show_artist_row(ui, rect, &group);
                 }
-                let used = ui.cursor().min.y - top;
-                if used < row_step {
-                    ui.add_space(row_step - used);
-                }
+                ui.advance_cursor_after_rect(rect);
                 ui.painter().hline(
-                    ui.max_rect().x_range(),
-                    top + row_height,
+                    rect.x_range(),
+                    rect.min.y + row_height,
                     (1.0, egui::Color32::GRAY.linear_multiply(0.25)),
                 );
             }
@@ -1062,16 +1220,32 @@ impl LibraryApp {
             .map(|album| album.tracks.clone())
             .unwrap_or_default();
         let source = self.album_art_source(&tracks);
-        ui.horizontal(|ui| {
-            self.show_artwork(ui, source, ALBUM_HEADER_COVER);
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
+        let top = ui.cursor().min.y;
+        let cover_cell = fixed_cell(
+            ui.cursor().min.x,
+            top,
+            ALBUM_HEADER_COVER + 8.0,
+            ALBUM_HEADER_COVER + 8.0,
+        );
+        let text_cell_rect = fixed_cell(
+            cover_cell.max.x + 8.0,
+            top,
+            (ui.max_rect().max.x - 8.0 - cover_cell.max.x - 8.0).max(80.0),
+            ALBUM_HEADER_COVER + 8.0,
+        );
+        self.show_artwork(ui, cover_cell.shrink(4.0), source);
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(text_cell_rect).layout(
+                egui::Layout::top_down(egui::Align::LEFT).with_cross_align(egui::Align::Center),
+            ),
+            |ui| {
                 ui.label(egui::RichText::new(self.album_label(key)).strong());
                 if let Some(artist) = key.artist.as_deref() {
                     ui.label(egui::RichText::new(artist).weak());
                 }
-            });
-        });
+            },
+        );
+        ui.advance_cursor_after_rect(cover_cell.union(text_cell_rect));
         ui.add_space(8.0);
         self.index
             .ensure_album_rows(key, &self.search, self.sort_ascending);
@@ -1089,7 +1263,10 @@ impl LibraryApp {
         let row_step = row_height + ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical().show_rows(ui, row_height, total, |ui, range| {
             for position in range {
-                let top = ui.cursor().min.y;
+                let rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(ui.available_width(), row_step),
+                );
                 let group = match source {
                     AlbumSource::All => self.index.album_at(position).cloned(),
                     AlbumSource::Artist => self
@@ -1100,103 +1277,176 @@ impl LibraryApp {
                         .cloned(),
                 };
                 if let Some(group) = group {
-                    self.show_album_row(ui, &group);
+                    self.show_album_row(ui, rect, &group);
                 }
-                let used = ui.cursor().min.y - top;
-                if used < row_step {
-                    ui.add_space(row_step - used);
-                }
+                ui.advance_cursor_after_rect(rect);
                 ui.painter().hline(
-                    ui.max_rect().x_range(),
-                    top + row_height,
+                    rect.x_range(),
+                    rect.min.y + row_height,
                     (1.0, egui::Color32::GRAY.linear_multiply(0.25)),
                 );
             }
         });
     }
 
-    fn show_artist_row(&mut self, ui: &mut egui::Ui, group: &ArtistGroup) {
+    fn show_artist_row(&mut self, ui: &mut egui::Ui, rect: egui::Rect, group: &ArtistGroup) {
+        let gap = ui.spacing().item_spacing.x;
+        let height = rect.height() - ui.spacing().item_spacing.y - 12.0;
+        let top = rect.min.y + 6.0;
+        let right = rect.max.x - 4.0;
+        let play = fixed_cell(right - 56.0, top, 56.0, height);
+        let tracks = fixed_cell(play.min.x - gap - 78.0, top, 78.0, height);
+        let albums = fixed_cell(tracks.min.x - gap - 88.0, top, 88.0, height);
+        let cover = fixed_cell(rect.min.x + 4.0, top, COVER_SIZE + 8.0, height);
+        let name = fixed_cell(
+            cover.max.x + gap,
+            top,
+            (albums.min.x - gap - cover.max.x - gap).max(60.0),
+            height,
+        );
+
         let label = self.artist_label(&group.key);
-        let albums = group.albums.len();
-        let tracks = group.tracks;
-        let id = format!("artist|{}", group.key.name.as_deref().unwrap_or_default());
-        ui.push_id(id, |ui| {
-            ui.horizontal(|ui| {
-                let source = self.artist_art_source(group);
-                self.show_artwork(ui, source, COVER_SIZE);
-                ui.add_space(4.0);
-                if ui
-                    .button(egui::RichText::new(label.as_str()).strong())
-                    .on_hover_text(self.tr("hint.open_artist"))
-                    .clicked()
+        let album_text = l10n::trf(
+            self.locale,
+            "artist.album_count",
+            &[&group.albums.len().to_string()],
+        );
+        let track_text = l10n::trf(
+            self.locale,
+            "album.track_count",
+            &[&group.tracks.to_string()],
+        );
+        let key = group.key.clone();
+        let positions = group.albums.clone();
+        let source = self.artist_art_source(group);
+        let open_tip = self.tr("hint.open_artist");
+        let play_label = self.tr("button.play");
+        let play_tip = self.tr("hint.play_artist");
+
+        ui.push_id(
+            format!("artist|{}", key.name.as_deref().unwrap_or_default()),
+            |ui| {
+                self.show_artwork(ui, cover.shrink(4.0), source);
+                if text_cell(
+                    ui,
+                    name,
+                    egui::RichText::new(label.as_str()).strong(),
+                    false,
+                    true,
+                )
+                .on_hover_text(open_tip)
+                .clicked()
                 {
-                    self.selected_artist = Some(group.key.clone());
+                    self.selected_artist = Some(key.clone());
                     self.selected_album = None;
                     self.editing = None;
                 }
-                let album_text =
-                    l10n::trf(self.locale, "artist.album_count", &[&albums.to_string()]);
-                ui.label(egui::RichText::new(album_text).small().weak());
-                let track_text =
-                    l10n::trf(self.locale, "album.track_count", &[&tracks.to_string()]);
-                ui.label(egui::RichText::new(track_text).small().weak());
+                text_cell(
+                    ui,
+                    albums,
+                    egui::RichText::new(album_text.as_str()).small().weak(),
+                    false,
+                    false,
+                );
+                text_cell(
+                    ui,
+                    tracks,
+                    egui::RichText::new(track_text.as_str()).small().weak(),
+                    false,
+                    false,
+                );
                 if ui
-                    .button(self.tr("button.play"))
-                    .on_hover_text(self.tr("hint.play_artist"))
+                    .put(play, egui::Button::new(play_label).min_size(play.size()))
+                    .on_hover_text(play_tip)
                     .clicked()
                 {
-                    let positions = group.albums.clone();
                     self.play_artist(&positions);
                 }
-            });
-        });
+            },
+        );
     }
 
-    fn show_album_row(&mut self, ui: &mut egui::Ui, group: &AlbumGroup) {
+    fn show_album_row(&mut self, ui: &mut egui::Ui, rect: egui::Rect, group: &AlbumGroup) {
+        let gap = ui.spacing().item_spacing.x;
+        // Cells are inset vertically so buttons and covers sit inside the row instead of
+        // reaching over the divider.
+        let height = rect.height() - ui.spacing().item_spacing.y - 12.0;
+        let top = rect.min.y + 6.0;
+        let right = rect.max.x - 4.0;
+        let play = fixed_cell(right - 56.0, top, 56.0, height);
+        let duration = fixed_cell(play.min.x - gap - 66.0, top, 66.0, height);
+        let counts = fixed_cell(duration.min.x - gap - 78.0, top, 78.0, height);
+        let artist_cell = fixed_cell(counts.min.x - gap - 170.0, top, 170.0, height);
+        let cover = fixed_cell(rect.min.x + 4.0, top, COVER_SIZE + 8.0, height);
+        let title = fixed_cell(
+            cover.max.x + gap,
+            top,
+            (artist_cell.min.x - gap - cover.max.x - gap).max(60.0),
+            height,
+        );
+
         let label = self.album_label(&group.key);
-        let artist = group.key.artist.clone();
+        let artist_text = group.key.artist.clone();
         let tracks = group.tracks.clone();
+        let key = group.key.clone();
+        let count_text = l10n::trf(
+            self.locale,
+            "album.track_count",
+            &[&tracks.len().to_string()],
+        );
+        let total_text = self
+            .album_duration(&tracks)
+            .map(|total| format!("({})", domain::format_time(total)));
+        let source = self.album_art_source(&tracks);
+        let open_tip = self.tr("hint.open_album");
+        let play_label = self.tr("button.play");
+        let play_tip = self.tr("hint.play_album");
         let id = format!(
             "{}|{}",
-            group.key.album.as_deref().unwrap_or_default(),
-            group.key.artist.as_deref().unwrap_or_default(),
+            key.album.as_deref().unwrap_or_default(),
+            key.artist.as_deref().unwrap_or_default(),
         );
+
         ui.push_id(id, |ui| {
-            ui.horizontal(|ui| {
-                let source = self.album_art_source(&group.tracks);
-                self.show_artwork(ui, source, COVER_SIZE);
-                ui.add_space(4.0);
-                if ui
-                    .button(egui::RichText::new(label.as_str()).strong())
-                    .on_hover_text(self.tr("hint.open_album"))
-                    .clicked()
-                {
-                    self.selected_album = Some(group.key.clone());
-                }
-                if let Some(artist) = &artist {
-                    ui.label(egui::RichText::new(artist.as_str()).weak());
-                }
-                let count = l10n::trf(
-                    self.locale,
-                    "album.track_count",
-                    &[&tracks.len().to_string()],
+            self.show_artwork(ui, cover.shrink(4.0), source);
+            if text_cell(
+                ui,
+                title,
+                egui::RichText::new(label.as_str()).strong(),
+                false,
+                true,
+            )
+            .on_hover_text(open_tip)
+            .clicked()
+            {
+                self.selected_album = Some(key.clone());
+            }
+            if let Some(artist) = &artist_text {
+                text_cell(ui, artist_cell, artist.as_str(), false, false);
+            }
+            text_cell(
+                ui,
+                counts,
+                egui::RichText::new(count_text.as_str()).small().weak(),
+                false,
+                false,
+            );
+            if let Some(total) = &total_text {
+                text_cell(
+                    ui,
+                    duration,
+                    egui::RichText::new(total.as_str()).small().weak(),
+                    true,
+                    false,
                 );
-                ui.label(egui::RichText::new(count).small().weak());
-                if let Some(duration) = self.album_duration(&tracks) {
-                    ui.label(
-                        egui::RichText::new(format!("({})", domain::format_time(duration)))
-                            .small()
-                            .weak(),
-                    );
-                }
-                if ui
-                    .button(self.tr("button.play"))
-                    .on_hover_text(self.tr("hint.play_album"))
-                    .clicked()
-                {
-                    self.play_album(&tracks);
-                }
-            });
+            }
+            if ui
+                .put(play, egui::Button::new(play_label).min_size(play.size()))
+                .on_hover_text(play_tip)
+                .clicked()
+            {
+                self.play_album(&tracks);
+            }
         });
     }
 
@@ -1386,34 +1636,46 @@ impl LibraryApp {
 
     /// Reserve and draw a cover slot. The box is allocated even while the decode is pending
     /// or when there is no cover, so virtualized rows keep a fixed height.
-    fn show_artwork(&mut self, ui: &mut egui::Ui, source: Option<ArtSource>, box_size: f32) {
-        let slot = egui::vec2(box_size, box_size);
+    /// Draw a cover inside a fixed cell. The texture must be forced to the fitted size:
+    /// an unconstrained egui image paints at its own pixel size, which for a 256px
+    /// thumbnail would swallow the whole row.
+    /// Draw a cover inside a fixed cell and return the rect it occupied. The texture must
+    /// be forced to the fitted size: an unconstrained egui image paints at its own pixel
+    /// size, which for a 256px thumbnail would swallow the whole row.
+    fn show_artwork(
+        &mut self,
+        ui: &mut egui::Ui,
+        cell: egui::Rect,
+        source: Option<ArtSource>,
+    ) -> egui::Rect {
         let texture = source
             .and_then(|source| self.artwork_texture(&source))
             .flatten();
         match texture {
             Some(handle) => {
                 let [width, height] = handle.size();
-                let scale = (box_size / width as f32)
-                    .min(box_size / height as f32)
+                let scale = (cell.width() / width as f32)
+                    .min(cell.height() / height as f32)
                     .min(1.0);
                 let size = egui::vec2(width as f32 * scale, height as f32 * scale);
-                let offset = (slot - size) * 0.5;
-                ui.add_space(offset.y.max(0.0));
-                let cursor = ui.cursor().min;
+                let offset = (cell.size() - size) * 0.5;
+                let rect = egui::Rect::from_min_size(cell.min + offset, size);
                 ui.put(
-                    egui::Rect::from_min_size(cursor + egui::vec2(offset.x.max(0.0), 0.0), size),
-                    egui::Image::from_texture(&handle),
+                    rect,
+                    egui::Image::from_texture(&handle)
+                        .max_size(cell.size())
+                        .fit_to_exact_size(size),
                 );
+                rect
             }
             None => {
-                let (rect, _) = ui.allocate_exact_size(slot, egui::Sense::hover());
                 ui.painter().rect_stroke(
-                    rect.shrink(1.0),
+                    cell.shrink(1.0),
                     2.0,
                     egui::Stroke::new(1.0, egui::Color32::GRAY.linear_multiply(0.35)),
                     egui::StrokeKind::Inside,
                 );
+                cell
             }
         }
     }
@@ -2221,6 +2483,15 @@ mod tests {
         app.poll_metadata_index();
 
         assert!(!app.metadata_indexing);
+        assert!(
+            app.status.is_some(),
+            "a pass that read everything should report success"
+        );
+        assert!(
+            app.error.is_none() && !app.metadata_index_stalled,
+            "a completed worker is not a stall: {:?}",
+            app.error
+        );
         assert_eq!(
             app.metadata_cache[&path]
                 .as_ref()
@@ -2544,25 +2815,81 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_cover_still_reserves_its_box() {
+    fn an_absent_cover_still_occupies_its_cell() {
         let (_dir, mut app) = album_library();
-        let mut advance = 0.0;
+        let cell = fixed_cell(10.0, 20.0, COVER_SIZE + 8.0, 44.0);
+        let mut drawn = egui::Rect::NOTHING;
         egui::__run_test_ui(|ui| {
-            ui.horizontal(|ui| {
-                let before = ui.cursor().min.x;
-                app.show_artwork(ui, None, COVER_SIZE);
-                advance = ui.cursor().min.x - before;
-            });
+            drawn = app.show_artwork(ui, cell, None);
         });
-        // Virtualized rows rely on a fixed height, so the slot exists even with no art.
-        assert!(
-            advance >= COVER_SIZE,
-            "placeholder advanced only {advance} of {COVER_SIZE}"
-        );
+        // The slot is claimed rather than skipped, so rows keep their height whether a
+        // cover is missing or still decoding.
+        assert_eq!(drawn, cell);
         assert!(
             app.artwork_pending.is_empty(),
             "an absent cover has nothing to fetch"
         );
+    }
+
+    #[test]
+    fn a_decoded_cover_is_fitted_into_its_cell() {
+        let dir = tempfile::tempdir().unwrap();
+        let art = dir.path().join("cover.png");
+        // Deliberately larger than the cell: the texture must never paint at this size.
+        image::RgbaImage::from_pixel(256, 256, image::Rgba([9, 9, 9, 255]))
+            .save(&art)
+            .unwrap();
+        let source = ArtSource::File(art.clone());
+        let cell = fixed_cell(10.0, 20.0, COVER_SIZE + 8.0, 44.0);
+
+        let mut app = LibraryApp::default();
+        let mut drawn = egui::Rect::NOTHING;
+        egui::__run_test_ui(|ui| {
+            let thumb = media::artwork::thumbnail(&fs::read(&art).unwrap()).unwrap();
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([thumb.width, thumb.height], &thumb.rgba);
+            let handle = ui
+                .ctx()
+                .load_texture("fit-test", image, egui::TextureOptions::LINEAR);
+            app.artwork.insert(source.clone(), Some(handle));
+            drawn = app.show_artwork(ui, cell, Some(source.clone()));
+        });
+        assert!(
+            drawn.width() <= cell.width() && drawn.height() <= cell.height(),
+            "cover painted at {:?}, larger than its cell {:?}",
+            drawn.size(),
+            cell.size()
+        );
+        assert!(cell.contains(drawn.min) && cell.contains(drawn.max));
+    }
+
+    #[test]
+    fn a_worker_that_died_early_is_reported_as_stalled() {
+        let mut app = LibraryApp {
+            music_files: vec![PathBuf::from("/music/a.mp3")],
+            ..Default::default()
+        };
+        // A thread that has already returned while the shared state still claims to be
+        // reading: this is what a panicked worker looks like from the UI side.
+        let worker = thread::spawn(|| {});
+        while !worker.is_finished() {
+            thread::yield_now();
+        }
+        app.metadata_worker = Some(worker);
+        app.metadata_indexing = true;
+        {
+            let mut shared = app.metadata_index.lock().unwrap();
+            shared.running = true;
+            shared.total = 10;
+            shared.indexed = 2;
+        }
+
+        app.poll_metadata_index();
+
+        assert!(!app.metadata_indexing);
+        assert!(app.metadata_index_stalled);
+        assert!(app.error.is_some(), "a dead worker must be reported");
+        assert!(app.status.is_none());
     }
 
     #[test]

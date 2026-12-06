@@ -30,6 +30,19 @@ The initial Rust/egui/eframe desktop shell is implemented, with navigation for t
 
 Run the desktop application with `cargo run`.
 
+### Checking the interface
+
+List layout is worth looking at, not just testing: a virtualized row grid breaks
+silently when a widget grows past its allotted height. On a Wayland session the app's
+window is not reachable through X11 grabbing, so either ask the compositor for it —
+KWin exposes `org.kde.KWin.ScreenShot2` `CaptureActiveWindow`, which writes raw pixels
+into a pipe you pass it — or run the app on its X11 backend by clearing
+`WAYLAND_DISPLAY` and read the window with `XGetImage`.
+
+`ICRAFTMUSIC_VIEW=tracks|albums|artists` starts the music section in a chosen view so a
+screenshot run can reach the grouped views without needing to click. It is a
+verification aid only; nothing else about startup reads the environment.
+
 ## Contributing
 
 Ideas, issue reports, and contributions are welcome. Please open an issue to discuss significant changes before starting implementation.
