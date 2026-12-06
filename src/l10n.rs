@@ -65,15 +65,24 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
         (_, "button.close_edit") => "Close edit",
         (_, "button.clear_history") => "Clear history",
         (_, "button.remove") => "Remove",
+        (_, "button.show_tracks") => "Tracks",
+        (_, "button.show_albums") => "Albums",
+        (_, "button.back_to_albums") => "← Albums",
+
+        (_, "album.singles") => "Singles",
+        (_, "album.track_count") => "{} tracks",
+
+        (_, "hint.open_album") => "Open this album",
+        (_, "hint.play_album") => "Play the album from its first track",
 
         (_, "search.hint") => "Search your library",
+        (_, "search.no_results") => "No files match this search.",
 
         _ => key,
     }
 }
 
 /// Translate with `{}` placeholders filled from `args`, left to right.
-#[allow(dead_code)] // exercised in tests; used once a second locale exists
 pub fn trf(locale: Locale, key: &'static str, args: &[&str]) -> String {
     let template = tr(locale, key);
     let mut out = String::with_capacity(template.len());
@@ -108,6 +117,22 @@ mod tests {
             "Your podcast library is empty."
         );
         assert_eq!(tr(Locale::English, "button.add_files"), "Add files…");
+    }
+
+    #[test]
+    fn album_strings_resolve() {
+        assert_eq!(tr(Locale::English, "album.singles"), "Singles");
+        assert_eq!(tr(Locale::English, "button.show_albums"), "Albums");
+        assert_eq!(tr(Locale::English, "button.show_tracks"), "Tracks");
+        assert_eq!(tr(Locale::English, "button.back_to_albums"), "← Albums");
+        assert_eq!(
+            tr(Locale::English, "search.no_results"),
+            "No files match this search."
+        );
+        assert_eq!(
+            trf(Locale::English, "album.track_count", &["3"]),
+            "3 tracks"
+        );
     }
 
     #[test]

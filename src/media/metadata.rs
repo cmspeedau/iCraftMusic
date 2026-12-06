@@ -23,6 +23,8 @@ pub struct FileTags {
     pub album: Option<String>,
     pub genre: Option<String>,
     pub year: Option<u32>,
+    /// Position on its album, used to order tracks inside an album.
+    pub track: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -126,8 +128,25 @@ fn apply_tags(metadata: &mut TrackMetadata, revision: &MetadataRevision) {
                     .year
                     .or_else(|| tag_text(&tag.value).and_then(parse_year));
             }
+            StandardTagKey::TrackNumber => {
+                metadata.tags.track = metadata.tags.track.or_else(|| tag_number(&tag.value));
+            }
             _ => {}
         }
+    }
+}
+
+/// Track positions arrive either as text ("3", or "3/12" where the first number is the
+/// track) or as a plain integer depending on the tag format.
+fn tag_number(value: &Value) -> Option<u32> {
+    match value {
+        Value::UnsignedInt(number) => u32::try_from(*number).ok(),
+        Value::SignedInt(number) => u32::try_from(*number).ok(),
+        Value::String(text) => text
+            .split(|character: char| !character.is_ascii_digit())
+            .find(|part| !part.is_empty())
+            .and_then(|part| part.parse().ok()),
+        _ => None,
     }
 }
 
@@ -284,6 +303,7 @@ mod tests {
                 ("IPRD", "Tagged Album"),
                 ("IGNR", "Tagged Genre"),
                 ("ICRD", "1988-05-04"),
+                ("IPRT", "3/12"),
             ],
         );
 
@@ -296,6 +316,7 @@ mod tests {
                 album: Some("Tagged Album".to_string()),
                 genre: Some("Tagged Genre".to_string()),
                 year: Some(1988),
+                track: Some(3),
             }
         );
     }

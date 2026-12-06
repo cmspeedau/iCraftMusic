@@ -21,8 +21,25 @@ pub struct IndexRow {
     pub path: PathBuf,
     pub title: String,
     pub artist: Option<String>,
+    pub album: Option<String>,
+    pub track: Option<u32>,
     sort_key: String,
     search_key: String,
+}
+
+/// Identifies one album: the same album name by two artists is two albums.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AlbumKey {
+    pub album: Option<String>,
+    pub artist: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AlbumGroup {
+    pub key: AlbumKey,
+    /// Row numbers of the album's tracks, in play order.
+    pub tracks: Vec<usize>,
+    sort_key: String,
 }
 
 #[derive(PartialEq, Eq)]
@@ -38,6 +55,21 @@ struct ViewKey {
     ascending: bool,
 }
 
+#[derive(PartialEq, Eq)]
+struct AlbumsSignature {
+    revision: u64,
+    query: String,
+    ascending: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct AlbumRowsSignature {
+    revision: u64,
+    key: AlbumKey,
+    query: String,
+    ascending: bool,
+}
+
 #[derive(Default)]
 pub struct LibraryIndex {
     /// Row `i` describes file `i` of the synced section, so a row number can be
@@ -47,6 +79,12 @@ pub struct LibraryIndex {
     view: Vec<usize>,
     key: Option<CacheKey>,
     view_key: Option<ViewKey>,
+    /// Bumped whenever row contents change, so derived caches know to rebuild.
+    revision: u64,
+    albums: Vec<AlbumGroup>,
+    albums_signature: Option<AlbumsSignature>,
+    album_rows: Vec<usize>,
+    album_rows_signature: Option<AlbumRowsSignature>,
     membership: HashSet<PathBuf>,
     audio_positions: HashMap<PathBuf, (LibrarySection, usize)>,
     recently_added: Vec<PathBuf>,
@@ -94,6 +132,7 @@ impl LibraryIndex {
             }
         }
         self.view_key = None;
+        self.revision += 1;
         self.key = Some(key);
         true
     }
@@ -152,8 +191,106 @@ impl LibraryIndex {
         }
         if changed {
             self.view_key = None;
+            self.revision += 1;
         }
         changed
+    }
+
+    /// Group the section's rows into albums. An album matches the search when any of its
+    /// tracks match, and only the matching tracks stay in the group. Returns true when the
+    /// groups were rebuilt.
+    pub fn ensure_albums(&mut self, query: &str, ascending: bool) -> bool {
+        let signature = AlbumsSignature {
+            revision: self.revision,
+            query: query.trim().to_lowercase(),
+            ascending,
+        };
+        if self.albums_signature.as_ref() == Some(&signature) {
+            return false;
+        }
+
+        let mut grouped: HashMap<AlbumKey, Vec<usize>> = HashMap::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            if !signature.query.is_empty() && !row.search_key.contains(&signature.query) {
+                continue;
+            }
+            grouped.entry(album_key(row)).or_default().push(index);
+        }
+
+        let mut albums: Vec<AlbumGroup> = grouped
+            .into_iter()
+            .map(|(key, mut tracks)| {
+                sort_tracks(&mut tracks, &self.rows);
+                let sort_key = format!(
+                    "{} {}",
+                    key.album.as_deref().unwrap_or_default().to_lowercase(),
+                    key.artist.as_deref().unwrap_or_default().to_lowercase(),
+                );
+                AlbumGroup {
+                    sort_key,
+                    key,
+                    tracks,
+                }
+            })
+            .collect();
+        albums.sort_by(|a, b| {
+            // Tracks with no album are a catch-all bucket rather than a name, so they
+            // stay at the end whichever way the list is sorted.
+            match (a.key.album.is_none(), b.key.album.is_none()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => {
+                    let ordering = a
+                        .sort_key
+                        .cmp(&b.sort_key)
+                        .then_with(|| a.key.artist.cmp(&b.key.artist));
+                    if ascending {
+                        ordering
+                    } else {
+                        ordering.reverse()
+                    }
+                }
+            }
+        });
+
+        self.albums = albums;
+        self.albums_signature = Some(signature);
+        true
+    }
+
+    pub fn album_groups(&self) -> &[AlbumGroup] {
+        &self.albums
+    }
+
+    pub fn album_at(&self, position: usize) -> Option<&AlbumGroup> {
+        self.albums.get(position)
+    }
+
+    /// Cache the row numbers of one album, in play order. Returns true when recomputed.
+    pub fn ensure_album_rows(&mut self, key: &AlbumKey, query: &str, ascending: bool) -> bool {
+        let signature = AlbumRowsSignature {
+            revision: self.revision,
+            key: key.clone(),
+            query: query.trim().to_lowercase(),
+            ascending,
+        };
+        if self.album_rows_signature.as_ref() == Some(&signature) {
+            return false;
+        }
+        self.ensure_albums(&signature.query, signature.ascending);
+        self.album_rows = self
+            .albums
+            .iter()
+            .find(|album| album.key == signature.key)
+            .map(|album| album.tracks.clone())
+            .unwrap_or_default();
+        self.album_rows_signature = Some(signature);
+        true
+    }
+
+    pub fn album_rows(&self) -> &[usize] {
+        &self.album_rows
     }
 
     /// Whether the path is still part of the library.
@@ -233,6 +370,10 @@ fn build_row(
         sort_key: title.to_lowercase(),
         title,
         artist,
+        album,
+        track: read
+            .and_then(|metadata| metadata.as_ref())
+            .and_then(|metadata| metadata.tags.track),
         search_key,
     }
 }
@@ -242,6 +383,32 @@ fn search(haystack: &mut String, value: Option<&str>) {
         haystack.push(' ');
         haystack.push_str(&value.to_lowercase());
     }
+}
+
+/// Tracks that carry no album tag are collected together instead of forming one bucket
+/// per artist.
+fn album_key(row: &IndexRow) -> AlbumKey {
+    match row.album.clone() {
+        Some(album) => AlbumKey {
+            album: Some(album),
+            artist: row.artist.clone(),
+        },
+        None => AlbumKey {
+            album: None,
+            artist: None,
+        },
+    }
+}
+
+/// Tagged track order wins; tracks without a number follow the titled ones.
+fn sort_tracks(tracks: &mut [usize], rows: &[IndexRow]) {
+    tracks.sort_by(|a, b| {
+        let (a, b) = (&rows[*a], &rows[*b]);
+        a.track
+            .unwrap_or(u32::MAX)
+            .cmp(&b.track.unwrap_or(u32::MAX))
+            .then_with(|| a.sort_key.cmp(&b.sort_key))
+    });
 }
 
 fn modification_time(path: &Path) -> SystemTime {
@@ -298,9 +465,16 @@ mod tests {
                 album: album.map(str::to_string),
                 genre: None,
                 year: None,
+                track: None,
             },
             ..TrackMetadata::default()
         }
+    }
+
+    fn tagged_track(title: &str, album: &str, track: u32) -> TrackMetadata {
+        let mut metadata = tagged(Some(title), Some("Album Artist"), Some(album));
+        metadata.tags.track = Some(track);
+        metadata
     }
 
     #[test]
@@ -441,6 +615,143 @@ mod tests {
         let mut index = indexed(&files, HashMap::new());
         index.set_view("", true);
         assert_eq!(index.view(), &[0, 1]);
+    }
+
+    fn album_metadata() -> HashMap<PathBuf, Option<TrackMetadata>> {
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            path("/music/b-second.mp3"),
+            Some(tagged_track("B Second", "B Album", 2)),
+        );
+        metadata.insert(
+            path("/music/a-first.mp3"),
+            Some(tagged_track("A First", "B Album", 1)),
+        );
+        metadata.insert(
+            path("/music/other.mp3"),
+            Some(tagged_track("Other Song", "A Album", 1)),
+        );
+        metadata.insert(path("/music/single.mp3"), Some(tagged(None, None, None)));
+        metadata
+    }
+
+    fn album_files() -> Vec<PathBuf> {
+        vec![
+            path("/music/b-second.mp3"),
+            path("/music/a-first.mp3"),
+            path("/music/other.mp3"),
+            path("/music/single.mp3"),
+        ]
+    }
+
+    #[test]
+    fn albums_group_by_album_and_artist() {
+        let files = album_files();
+        let mut index = indexed_with(&files, HashMap::new(), album_metadata());
+        assert!(index.ensure_albums("", true));
+        let labels: Vec<Option<&str>> = index
+            .album_groups()
+            .iter()
+            .map(|group| group.key.album.as_deref())
+            .collect();
+        assert_eq!(labels, [Some("A Album"), Some("B Album"), None]);
+        assert_eq!(index.album_groups()[1].tracks.len(), 2);
+    }
+
+    #[test]
+    fn album_tracks_follow_tagged_track_numbers() {
+        let files = album_files();
+        let mut index = indexed_with(&files, HashMap::new(), album_metadata());
+        index.ensure_albums("", true);
+        let album = index
+            .album_groups()
+            .iter()
+            .find(|group| group.key.album.as_deref() == Some("B Album"))
+            .unwrap();
+        let titles: Vec<&str> = album
+            .tracks
+            .iter()
+            .map(|&row| index.row(row).unwrap().title.as_str())
+            .collect();
+        assert_eq!(titles, ["A First", "B Second"]);
+    }
+
+    #[test]
+    fn search_keeps_an_album_when_one_track_matches() {
+        let files = album_files();
+        let mut index = indexed_with(&files, HashMap::new(), album_metadata());
+        index.ensure_albums("b second", true);
+        assert_eq!(index.album_groups().len(), 1);
+        let group = &index.album_groups()[0];
+        assert_eq!(group.key.album.as_deref(), Some("B Album"));
+        assert_eq!(group.tracks.len(), 1);
+
+        index.ensure_albums("nothing matches", true);
+        assert!(index.album_groups().is_empty());
+    }
+
+    #[test]
+    fn album_order_follows_the_sort_toggle() {
+        let files = album_files();
+        let mut index = indexed_with(&files, HashMap::new(), album_metadata());
+        index.ensure_albums("", true);
+        let ascending: Vec<Option<String>> = index
+            .album_groups()
+            .iter()
+            .map(|group| group.key.album.clone())
+            .collect();
+        index.ensure_albums("", false);
+        let descending: Vec<Option<String>> = index
+            .album_groups()
+            .iter()
+            .map(|group| group.key.album.clone())
+            .collect();
+        assert_eq!(
+            ascending,
+            vec![
+                Some("A Album".to_string()),
+                Some("B Album".to_string()),
+                None
+            ]
+        );
+        // Names reverse, but the untitled bucket stays last.
+        assert_eq!(
+            descending,
+            vec![
+                Some("B Album".to_string()),
+                Some("A Album".to_string()),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn album_rows_are_cached_per_album() {
+        let files = album_files();
+        let mut index = indexed_with(&files, HashMap::new(), album_metadata());
+        index.ensure_albums("", true);
+        let key = index.album_groups()[1].key.clone();
+        assert!(index.ensure_album_rows(&key, "", true));
+        assert_eq!(index.album_rows(), &[1, 0]);
+        assert!(!index.ensure_album_rows(&key, "", true));
+
+        let other = index.album_groups()[0].key.clone();
+        assert!(index.ensure_album_rows(&other, "", true));
+        assert_eq!(index.album_rows(), &[2]);
+    }
+
+    #[test]
+    fn new_tags_rebuild_the_album_groups() {
+        let files = album_files();
+        let mut index = indexed_with(&files, HashMap::new(), HashMap::new());
+        index.ensure_albums("", true);
+        // Nothing is tagged yet, so everything is a single.
+        assert_eq!(index.album_groups().len(), 1);
+        assert!(index.album_groups()[0].key.album.is_none());
+
+        assert!(index.apply_metadata(&files, &HashMap::new(), &album_metadata()));
+        assert!(index.ensure_albums("", true));
+        assert_eq!(index.album_groups().len(), 3);
     }
 
     #[test]
@@ -597,12 +908,37 @@ mod tests {
         assert_eq!(index.recently_added().len(), RECENTLY_ADDED_LIMIT);
     }
 
+    fn album_metadata_for(files: &[PathBuf]) -> HashMap<PathBuf, Option<TrackMetadata>> {
+        files
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let tags = crate::media::metadata::FileTags {
+                    title: Some(format!("Track {index:05}")),
+                    artist: Some(format!("Artist {:03}", index / 500)),
+                    album: Some(format!("Album {:03}", index / 100)),
+                    genre: None,
+                    year: None,
+                    track: Some((index % 100) as u32 + 1),
+                };
+                (
+                    path.clone(),
+                    Some(TrackMetadata {
+                        tags,
+                        ..Default::default()
+                    }),
+                )
+            })
+            .collect()
+    }
+
     #[test]
     #[ignore = "large-library scaling check; run with cargo test --release -- --ignored"]
     fn indexing_a_large_library_stays_bounded() {
         let files: Vec<PathBuf> = (0..50_000)
             .map(|index| PathBuf::from(format!("/music/artist/track{index:05}.mp3")))
             .collect();
+        let metadata = album_metadata_for(&files);
         let started = Instant::now();
         let mut index = LibraryIndex::default();
         index.sync(
@@ -610,9 +946,15 @@ mod tests {
             1,
             [&files, &[], &[], &[]],
             &HashMap::new(),
-            &HashMap::new(),
+            &metadata,
         );
         let built = started.elapsed();
+
+        let started = Instant::now();
+        index.ensure_albums("", true);
+        let grouped = started.elapsed();
+        let albums = index.album_groups().len();
+
         let started = Instant::now();
         for frame in 0..100 {
             // A frame either reuses the cache or re-runs the visible query.
@@ -621,14 +963,19 @@ mod tests {
                 1,
                 [&files, &[], &[], &[]],
                 &HashMap::new(),
-                &HashMap::new(),
+                &metadata,
             );
             index.set_view(if frame % 2 == 0 { "" } else { "track1" }, true);
         }
         let frames = started.elapsed();
-        println!("50k rows: build {built:?}, 100 cached frames {frames:?}");
+        println!(
+            "50k rows: build {built:?}, {albums} albums grouped in {grouped:?}, \
+             100 cached frames {frames:?}"
+        );
+        assert_eq!(albums, 500);
         assert!(index.view().len() < files.len());
         assert!(built < std::time::Duration::from_secs(10));
+        assert!(grouped < std::time::Duration::from_secs(5));
     }
 
     fn set_mtime(path: &Path, time: SystemTime) {

@@ -57,7 +57,7 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 - [x] Browse and search music, movies, TV shows, and podcasts.
   - Each section lists its files with lazy duration metadata and a sort toggle (A-Z / Z-A). Search matches file names and any library metadata override (title, artist, album). Artwork is not yet available because no artwork pipeline exists.
 - [x] Display and edit core metadata and artwork; define safe conflict handling.
-  - Duration is read via Symphonia and displayed in library lists. Title, artist, album, genre, and year are editable as **library-only overrides** stored in `library.json`; the editor labels the fields as "this file is not modified", and clearing every field removes the override so the display value returns. Display and search use the precedence **override → embedded file tag → file name**. Artwork is not implemented: there is no artwork pipeline, and no tag or artwork write-back to media files is performed.
+  - Duration is read via Symphonia and displayed in library lists, along with the embedded title, artist, album, genre, year, and track number. Title, artist, album, genre, and year are editable as **library-only overrides** stored in `library.json`; the editor labels the fields as "this file is not modified", and clearing every field removes the override so the display value returns. Track number is read only, and is not editable or used outside album ordering. Display and search use the precedence **override → embedded file tag → file name**. Artwork is not implemented: there is no artwork pipeline, and no tag or artwork write-back to media files is performed.
 - [x] Add playlists or collections and basic library organization.
   - Create, name, delete, and populate playlists; add tracks from the music list; remove tracks; playlists persist to `library.json` and restore on startup.
 - [x] Persist the library between sessions and provide a documented backup/export path.
@@ -76,7 +76,8 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 - [ ] Provide queue, playback controls, and useful library views.
   - Transport controls, the seek bar, and the Up Next queue are in the bottom player bar and persist with the library; each section lists its files with sort and search.
   - Library rows show the title and artist from each file's own tags unless an override says otherwise, so lists read as a music library instead of a list of file names.
-  - Still outstanding: album/artist grouping and other music views, TV season/episode and podcast show/episode hierarchies, and artwork in any view.
+  - Music has a second grouping: an Albums view lists each album with its artist, track count, and total length (shown only once every track's length is known); drilling in lists that album's tracks in tagged track-number order, and Play queues the whole album from its first track. Tracks without an album tag collect under "Singles" at the end.
+  - Still outstanding: artist grouping and other music views, TV season/episode and podcast show/episode hierarchies, and artwork in any view.
 - [x] Add an **Up Next** queue so users can manage upcoming playback independently of saved playlists.
   - A queue drawer supports enqueueing selected music, play-now, reorder, remove, clear, previous/next history, and advancing when a track ends. The pending queue is persisted to `library.json` and restored on startup. It is independent of playlists.
 - [x] Track favorites/ratings and play history, with clear controls for viewing and clearing history.
@@ -91,8 +92,9 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
   - Search and sort run against cached per-file keys (file name plus title, artist, and album overrides) that are rebuilt only when the library contents, the overrides, or the selected section change; typing no longer re-lowercases every path on every frame.
   - Shortcut and playlist views resolve paths through a library-wide path set and a path → section position map instead of scanning each list per row, and Recently Added is capped at the 100 most recent music files with its modification-time scan repeated only when the library changes.
   - Verified by unit tests (cache reuse, search, case-insensitive sort, stale-entry filtering, caps) and a headless egui render test asserting that a 2,000-file list builds only the visible rows. The release-mode scaling check (`cargo test --release -- --ignored`) indexes 50,000 rows in ~54 ms and costs ~1.6 ms per frame when the search query changes every frame, measured on one Linux dev machine.
-  - Search and sort also cover embedded tags (title, artist, album, genre, year), gathered by a background pass that reports "Reading tags... n of m" in the top bar and folds results into the lists in throttled batches, so a large first run never blocks the interface. Verified with a threaded test that watches rows change from file names to tag titles.
-  - Remaining: profiling against real user libraries with artwork and long playlists on macOS and Windows, tag coverage for video containers (movies and TV shows still list file names), and grouping the music view by album or artist.
+  - Search and sort also cover embedded tags (title, artist, album, genre, year, track number), gathered by a background pass that reports "Reading tags... n of m" in the top bar and folds results into the lists in throttled batches, so a large first run never blocks the interface. Verified with a threaded test that watches rows change from file names to tag titles.
+  - The album grouping behind the Albums view is cached the same way and rebuilt only when rows change; the scaling check groups 50,000 rows into 500 albums in ~9 ms.
+  - Remaining: profiling against real user libraries with artwork and long playlists on macOS and Windows, tag coverage for video containers (movies and TV shows still list file names), and artist grouping or other music views beyond tracks and albums.
 - [ ] Document supported formats, known limitations, and troubleshooting.
 
 **Milestone:** A polished day-to-day media browsing and playback experience.
