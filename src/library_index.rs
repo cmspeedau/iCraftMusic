@@ -42,6 +42,22 @@ pub struct AlbumGroup {
     sort_key: String,
 }
 
+/// Identifies one artist. Tracks with no artist tag collect under `None`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ArtistKey {
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArtistGroup {
+    pub key: ArtistKey,
+    /// Positions into the album groups, in album order.
+    pub albums: Vec<usize>,
+    /// Total tracks across those albums, so the count does not need the album list.
+    pub tracks: usize,
+    sort_key: String,
+}
+
 #[derive(PartialEq, Eq)]
 struct CacheKey {
     section: LibrarySection,
@@ -70,6 +86,21 @@ struct AlbumRowsSignature {
     ascending: bool,
 }
 
+#[derive(PartialEq, Eq)]
+struct ArtistsSignature {
+    revision: u64,
+    query: String,
+    ascending: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct ArtistAlbumsSignature {
+    revision: u64,
+    key: ArtistKey,
+    query: String,
+    ascending: bool,
+}
+
 #[derive(Default)]
 pub struct LibraryIndex {
     /// Row `i` describes file `i` of the synced section, so a row number can be
@@ -85,6 +116,10 @@ pub struct LibraryIndex {
     albums_signature: Option<AlbumsSignature>,
     album_rows: Vec<usize>,
     album_rows_signature: Option<AlbumRowsSignature>,
+    artists: Vec<ArtistGroup>,
+    artists_signature: Option<ArtistsSignature>,
+    artist_albums: Vec<usize>,
+    artist_albums_signature: Option<ArtistAlbumsSignature>,
     membership: HashSet<PathBuf>,
     audio_positions: HashMap<PathBuf, (LibrarySection, usize)>,
     recently_added: Vec<PathBuf>,
@@ -293,6 +328,102 @@ impl LibraryIndex {
         &self.album_rows
     }
 
+    /// Group the album list by artist. An artist matches the search when any of their
+    /// tracks do, because the albums it builds on are already filtered. Returns true when
+    /// the groups were rebuilt.
+    pub fn ensure_artists(&mut self, query: &str, ascending: bool) -> bool {
+        let signature = ArtistsSignature {
+            revision: self.revision,
+            query: query.trim().to_lowercase(),
+            ascending,
+        };
+        if self.artists_signature.as_ref() == Some(&signature) {
+            return false;
+        }
+        self.ensure_albums(&signature.query, signature.ascending);
+
+        let mut grouped: HashMap<ArtistKey, Vec<usize>> = HashMap::new();
+        for (position, album) in self.albums.iter().enumerate() {
+            grouped
+                .entry(ArtistKey {
+                    name: album.key.artist.clone(),
+                })
+                .or_default()
+                .push(position);
+        }
+
+        let mut artists: Vec<ArtistGroup> = grouped
+            .into_iter()
+            .map(|(key, albums)| {
+                let tracks = albums
+                    .iter()
+                    .map(|&position| self.albums[position].tracks.len())
+                    .sum();
+                ArtistGroup {
+                    sort_key: key.name.as_deref().unwrap_or_default().to_lowercase(),
+                    tracks,
+                    key,
+                    albums,
+                }
+            })
+            .collect();
+        artists.sort_by(|a, b| {
+            // Unknown artists are a catch-all bucket, so they stay at the end whichever
+            // way the list is sorted.
+            match (a.key.name.is_none(), b.key.name.is_none()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => {
+                    let ordering = a.sort_key.cmp(&b.sort_key);
+                    if ascending {
+                        ordering
+                    } else {
+                        ordering.reverse()
+                    }
+                }
+            }
+        });
+
+        self.artists = artists;
+        self.artists_signature = Some(signature);
+        true
+    }
+
+    pub fn artists(&self) -> &[ArtistGroup] {
+        &self.artists
+    }
+
+    pub fn artist_at(&self, position: usize) -> Option<&ArtistGroup> {
+        self.artists.get(position)
+    }
+
+    /// Cache the album positions of one artist. Returns true when recomputed.
+    pub fn ensure_artist_albums(&mut self, key: &ArtistKey, query: &str, ascending: bool) -> bool {
+        let signature = ArtistAlbumsSignature {
+            revision: self.revision,
+            key: key.clone(),
+            query: query.trim().to_lowercase(),
+            ascending,
+        };
+        if self.artist_albums_signature.as_ref() == Some(&signature) {
+            return false;
+        }
+        self.ensure_artists(&signature.query, signature.ascending);
+        self.artist_albums = self
+            .artists
+            .iter()
+            .find(|artist| artist.key == signature.key)
+            .map(|artist| artist.albums.clone())
+            .unwrap_or_default();
+        self.artist_albums_signature = Some(signature);
+        true
+    }
+
+    pub fn artist_albums(&self) -> &[usize] {
+        &self.artist_albums
+    }
+
     /// Whether the path is still part of the library.
     pub fn contains(&self, path: &Path) -> bool {
         self.membership.contains(path)
@@ -387,16 +518,19 @@ fn search(haystack: &mut String, value: Option<&str>) {
 
 /// Tracks that carry no album tag are collected together instead of forming one bucket
 /// per artist.
+/// Blank tags count as missing so one stray `IPRD=""` does not create its own album.
+fn named(value: Option<&String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Album groups keep their artist, so an untagged album of a known artist reads as that
+/// artist's single instead of joining every other unknown-album track.
 fn album_key(row: &IndexRow) -> AlbumKey {
-    match row.album.clone() {
-        Some(album) => AlbumKey {
-            album: Some(album),
-            artist: row.artist.clone(),
-        },
-        None => AlbumKey {
-            album: None,
-            artist: None,
-        },
+    AlbumKey {
+        album: named(row.album.as_ref()),
+        artist: named(row.artist.as_ref()),
     }
 }
 
@@ -754,6 +888,157 @@ mod tests {
         assert_eq!(index.album_groups().len(), 3);
     }
 
+    fn two_artist_metadata() -> HashMap<PathBuf, Option<TrackMetadata>> {
+        let mut metadata = HashMap::new();
+        let mut add = |path: PathBuf, title: &str, artist: &str, album: &str, track: u32| {
+            let tags = crate::media::metadata::FileTags {
+                title: Some(title.to_string()),
+                artist: Some(artist.to_string()),
+                album: Some(album.to_string()),
+                genre: None,
+                year: None,
+                track: Some(track),
+            };
+            metadata.insert(
+                path,
+                Some(TrackMetadata {
+                    tags,
+                    ..Default::default()
+                }),
+            );
+        };
+        add(path("/music/one.mp3"), "One", "Beta Band", "Second LP", 1);
+        add(path("/music/two.mp3"), "Two", "Beta Band", "Alpha EP", 1);
+        add(path("/music/three.mp3"), "Three", "Alpha Act", "Debut", 1);
+        metadata.insert(
+            path("/music/loose.mp3"),
+            Some(tagged(None, Some("Alpha Act"), None)),
+        );
+        metadata
+    }
+
+    fn two_artist_files() -> Vec<PathBuf> {
+        vec![
+            path("/music/one.mp3"),
+            path("/music/two.mp3"),
+            path("/music/three.mp3"),
+            path("/music/loose.mp3"),
+        ]
+    }
+
+    #[test]
+    fn artists_group_albums_and_count_tracks() {
+        let files = two_artist_files();
+        let mut index = indexed_with(&files, HashMap::new(), two_artist_metadata());
+        assert!(index.ensure_artists("", true));
+        let names: Vec<Option<&str>> = index
+            .artists()
+            .iter()
+            .map(|artist| artist.key.name.as_deref())
+            .collect();
+        assert_eq!(names, vec![Some("Alpha Act"), Some("Beta Band")]);
+
+        let alpha = &index.artists()[0];
+        assert_eq!(alpha.albums.len(), 2, "one album plus an untagged single");
+        assert_eq!(alpha.tracks, 2);
+        assert_eq!(index.artists()[1].albums.len(), 2);
+        assert_eq!(index.artists()[1].tracks, 2);
+    }
+
+    #[test]
+    fn untagged_albums_stay_with_their_artist() {
+        let files = two_artist_files();
+        let mut index = indexed_with(&files, HashMap::new(), two_artist_metadata());
+        index.ensure_albums("", true);
+        let singles = index
+            .album_groups()
+            .iter()
+            .find(|album| album.key.album.is_none())
+            .expect("the untagged track should form a group");
+        assert_eq!(singles.key.artist.as_deref(), Some("Alpha Act"));
+    }
+
+    #[test]
+    fn artists_without_names_collect_last() {
+        let files = [path("/music/known.mp3"), path("/music/unknown.mp3")];
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            files[0].clone(),
+            Some(tagged(Some("Known"), Some("Zeta"), Some("Zed"))),
+        );
+        metadata.insert(files[1].clone(), Some(tagged(Some("Solo"), None, None)));
+        let mut index = indexed_with(&files, HashMap::new(), metadata);
+        index.ensure_artists("", true);
+        assert_eq!(
+            index
+                .artists()
+                .iter()
+                .map(|artist| artist.key.name.clone())
+                .collect::<Vec<_>>(),
+            vec![Some("Zeta".to_string()), None]
+        );
+        index.ensure_artists("", false);
+        assert!(index.artists().last().unwrap().key.name.is_none());
+    }
+
+    #[test]
+    fn artist_albums_are_cached_and_scoped() {
+        let files = two_artist_files();
+        let mut index = indexed_with(&files, HashMap::new(), two_artist_metadata());
+        index.ensure_artists("", true);
+        let beta = index.artists()[1].key.clone();
+        assert!(index.ensure_artist_albums(&beta, "", true));
+        let titles: Vec<&str> = index
+            .artist_albums()
+            .iter()
+            .map(|&position| {
+                index
+                    .album_at(position)
+                    .unwrap()
+                    .key
+                    .album
+                    .as_deref()
+                    .unwrap_or_default()
+            })
+            .collect();
+        // The artist's albums stay in album order, not library order.
+        assert_eq!(titles, vec!["Alpha EP", "Second LP"]);
+        assert!(!index.ensure_artist_albums(&beta, "", true));
+
+        let alpha = index.artists()[0].key.clone();
+        assert!(index.ensure_artist_albums(&alpha, "", true));
+        assert_eq!(index.artist_albums().len(), 2);
+    }
+
+    #[test]
+    fn search_filters_artists_by_any_of_their_tracks() {
+        let files = two_artist_files();
+        let mut index = indexed_with(&files, HashMap::new(), two_artist_metadata());
+        index.ensure_artists("three", true);
+        assert_eq!(
+            index
+                .artists()
+                .iter()
+                .map(|artist| artist.key.name.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("Alpha Act")]
+        );
+        index.ensure_artists("no such thing", true);
+        assert!(index.artists().is_empty());
+    }
+
+    #[test]
+    fn artist_groups_rebuild_when_tags_arrive() {
+        let files = two_artist_files();
+        let mut index = indexed_with(&files, HashMap::new(), HashMap::new());
+        index.ensure_artists("", true);
+        assert_eq!(index.artists().len(), 1, "one unknown-artist bucket");
+
+        assert!(index.apply_metadata(&files, &HashMap::new(), &two_artist_metadata()));
+        assert!(index.ensure_artists("", true));
+        assert_eq!(index.artists().len(), 2);
+    }
+
     #[test]
     fn unchanged_inputs_are_not_rebuilt() {
         let files = [path("/music/a.mp3")];
@@ -956,6 +1241,14 @@ mod tests {
         let albums = index.album_groups().len();
 
         let started = Instant::now();
+        index.ensure_artists("", true);
+        let artists_grouped = started.elapsed();
+        let artists = index.artists().len();
+        let first = index.artists()[0].key.clone();
+        assert!(index.ensure_artist_albums(&first, "", true));
+        let scoped = index.artist_albums().len();
+
+        let started = Instant::now();
         for frame in 0..100 {
             // A frame either reuses the cache or re-runs the visible query.
             index.sync(
@@ -970,9 +1263,12 @@ mod tests {
         let frames = started.elapsed();
         println!(
             "50k rows: build {built:?}, {albums} albums grouped in {grouped:?}, \
+             {artists} artists in {artists_grouped:?}, first artist holds {scoped} albums, \
              100 cached frames {frames:?}"
         );
         assert_eq!(albums, 500);
+        assert_eq!(artists, 100);
+        assert_eq!(scoped, 5);
         assert!(index.view().len() < files.len());
         assert!(built < std::time::Duration::from_secs(10));
         assert!(grouped < std::time::Duration::from_secs(5));

@@ -65,15 +65,24 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
         (_, "button.close_edit") => "Close edit",
         (_, "button.clear_history") => "Clear history",
         (_, "button.remove") => "Remove",
-        (_, "button.show_tracks") => "Tracks",
-        (_, "button.show_albums") => "Albums",
         (_, "button.back_to_albums") => "← Albums",
+        (_, "button.back_to_artist_albums") => "← Albums",
+        (_, "button.back_to_artists") => "← Artists",
+
+        (_, "view.tracks") => "Tracks",
+        (_, "view.albums") => "Albums",
+        (_, "view.artists") => "Artists",
 
         (_, "album.singles") => "Singles",
         (_, "album.track_count") => "{} tracks",
+        (_, "artist.unknown") => "Unknown artist",
+        (_, "artist.album_count") => "{} albums",
 
+        (_, "hint.group_by") => "Choose how this section is grouped",
         (_, "hint.open_album") => "Open this album",
+        (_, "hint.open_artist") => "Show this artist's albums and tracks",
         (_, "hint.play_album") => "Play the album from its first track",
+        (_, "hint.play_artist") => "Play every album by this artist",
 
         (_, "search.hint") => "Search your library",
         (_, "search.no_results") => "No files match this search.",
@@ -120,11 +129,14 @@ mod tests {
     }
 
     #[test]
-    fn album_strings_resolve() {
+    fn grouping_strings_resolve() {
         assert_eq!(tr(Locale::English, "album.singles"), "Singles");
-        assert_eq!(tr(Locale::English, "button.show_albums"), "Albums");
-        assert_eq!(tr(Locale::English, "button.show_tracks"), "Tracks");
+        assert_eq!(tr(Locale::English, "artist.unknown"), "Unknown artist");
+        assert_eq!(tr(Locale::English, "view.tracks"), "Tracks");
+        assert_eq!(tr(Locale::English, "view.albums"), "Albums");
+        assert_eq!(tr(Locale::English, "view.artists"), "Artists");
         assert_eq!(tr(Locale::English, "button.back_to_albums"), "← Albums");
+        assert_eq!(tr(Locale::English, "button.back_to_artists"), "← Artists");
         assert_eq!(
             tr(Locale::English, "search.no_results"),
             "No files match this search."
@@ -132,6 +144,10 @@ mod tests {
         assert_eq!(
             trf(Locale::English, "album.track_count", &["3"]),
             "3 tracks"
+        );
+        assert_eq!(
+            trf(Locale::English, "artist.album_count", &["2"]),
+            "2 albums"
         );
     }
 

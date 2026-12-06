@@ -9,7 +9,7 @@ use eframe::egui;
 use crate::domain;
 use crate::domain::LibrarySection;
 use crate::l10n::{self, Locale};
-use crate::library_index::{AlbumGroup, AlbumKey, LibraryIndex};
+use crate::library_index::{AlbumGroup, AlbumKey, ArtistGroup, ArtistKey, LibraryIndex};
 use crate::media;
 use crate::storage;
 use crate::storage::{MetadataOverride, PositionEntry};
@@ -34,6 +34,7 @@ pub enum MusicView {
     #[default]
     Tracks,
     Albums,
+    Artists,
 }
 
 /// Which cached row order a list is rendering.
@@ -41,6 +42,13 @@ pub enum MusicView {
 enum RowSource {
     Flat,
     Album,
+}
+
+/// Which cached album list the album rows are reading.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlbumSource {
+    All,
+    Artist,
 }
 
 /// In-memory draft while the metadata editor is open. Empty strings mean
@@ -103,6 +111,7 @@ pub struct LibraryApp {
     pub index: LibraryIndex,
     pub music_view: MusicView,
     pub selected_album: Option<AlbumKey>,
+    pub selected_artist: Option<ArtistKey>,
     /// Bumped whenever the files or metadata overrides in the library change.
     pub library_generation: u64,
     pub status: Option<String>,
@@ -713,19 +722,23 @@ impl LibraryApp {
                 self.sort_ascending = !self.sort_ascending;
             }
             if section == LibrarySection::Music {
-                let view_key = if self.music_view == MusicView::Albums {
-                    "button.show_tracks"
-                } else {
-                    "button.show_albums"
-                };
-                if ui.button(self.tr(view_key)).clicked() {
-                    self.music_view = if self.music_view == MusicView::Albums {
-                        MusicView::Tracks
-                    } else {
-                        MusicView::Albums
-                    };
-                    self.selected_album = None;
-                    self.editing = None;
+                for (view, key) in [
+                    (MusicView::Tracks, "view.tracks"),
+                    (MusicView::Albums, "view.albums"),
+                    (MusicView::Artists, "view.artists"),
+                ] {
+                    let active = self.music_view == view;
+                    if ui
+                        .selectable_label(active, self.tr(key))
+                        .on_hover_text(self.tr("hint.group_by"))
+                        .clicked()
+                        && !active
+                    {
+                        self.music_view = view;
+                        self.selected_album = None;
+                        self.selected_artist = None;
+                        self.editing = None;
+                    }
                 }
             }
             if ui.button(self.tr("button.add_files")).clicked() {
@@ -789,13 +802,23 @@ impl LibraryApp {
             return;
         }
 
-        // Albums is a music-only grouping: it depends on the tags the background pass reads.
-        if section == LibrarySection::Music && self.music_view == MusicView::Albums {
-            self.show_albums(ui, section);
-            if self.editing.is_some() {
-                self.show_editor(ui);
+        // Grouped views are music-only: they depend on the tags the background pass reads.
+        match self.music_view {
+            MusicView::Tracks => {}
+            MusicView::Albums => {
+                self.show_albums(ui, section);
+                if self.editing.is_some() {
+                    self.show_editor(ui);
+                }
+                return;
             }
-            return;
+            MusicView::Artists => {
+                self.show_artists(ui, section);
+                if self.editing.is_some() {
+                    self.show_editor(ui);
+                }
+                return;
+            }
         }
 
         // Search and sort run against cached keys, and only the rows inside the
@@ -935,29 +958,46 @@ impl LibraryApp {
     /// The music section grouped by album, with a drill-in to one album's tracks.
     fn show_albums(&mut self, ui: &mut egui::Ui, section: LibrarySection) {
         if let Some(key) = self.selected_album.clone() {
-            if ui.button(self.tr("button.back_to_albums")).clicked() {
-                self.selected_album = None;
+            self.show_album_tracks(ui, section, &key);
+            return;
+        }
+        self.index.ensure_albums(&self.search, self.sort_ascending);
+        let total = self.index.album_groups().len();
+        if total == 0 {
+            ui.label(self.tr("search.no_results"));
+            return;
+        }
+        self.show_album_rows(ui, AlbumSource::All, total);
+    }
+
+    /// The music section grouped by artist: the artist list, then that artist's albums,
+    /// then the chosen album's tracks.
+    fn show_artists(&mut self, ui: &mut egui::Ui, section: LibrarySection) {
+        if let Some(key) = self.selected_album.clone() {
+            self.show_album_tracks(ui, section, &key);
+            return;
+        }
+        if let Some(artist) = self.selected_artist.clone() {
+            if ui.button(self.tr("button.back_to_artists")).clicked() {
+                self.selected_artist = None;
                 return;
             }
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(self.album_label(&key)).strong());
-            if let Some(artist) = key.artist.as_deref() {
-                ui.label(egui::RichText::new(artist).weak());
-            }
+            ui.label(egui::RichText::new(self.artist_label(&artist)).strong());
             ui.add_space(8.0);
             self.index
-                .ensure_album_rows(&key, &self.search, self.sort_ascending);
-            let total = self.index.album_rows().len();
+                .ensure_artist_albums(&artist, &self.search, self.sort_ascending);
+            let total = self.index.artist_albums().len();
             if total == 0 {
                 ui.label(self.tr("search.no_results"));
                 return;
             }
-            self.show_track_rows(ui, section, true, RowSource::Album, total);
+            self.show_album_rows(ui, AlbumSource::Artist, total);
             return;
         }
 
-        self.index.ensure_albums(&self.search, self.sort_ascending);
-        let total = self.index.album_groups().len();
+        self.index.ensure_artists(&self.search, self.sort_ascending);
+        let total = self.index.artists().len();
         if total == 0 {
             ui.label(self.tr("search.no_results"));
             return;
@@ -967,7 +1007,65 @@ impl LibraryApp {
         egui::ScrollArea::vertical().show_rows(ui, row_height, total, |ui, range| {
             for position in range {
                 let top = ui.cursor().min.y;
-                if let Some(group) = self.index.album_at(position).cloned() {
+                if let Some(group) = self.index.artist_at(position).cloned() {
+                    self.show_artist_row(ui, &group);
+                }
+                let used = ui.cursor().min.y - top;
+                if used < row_step {
+                    ui.add_space(row_step - used);
+                }
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    top + row_height,
+                    (1.0, egui::Color32::GRAY.linear_multiply(0.25)),
+                );
+            }
+        });
+    }
+
+    fn show_album_tracks(&mut self, ui: &mut egui::Ui, section: LibrarySection, key: &AlbumKey) {
+        let back_key = if self.selected_artist.is_some() {
+            "button.back_to_artist_albums"
+        } else {
+            "button.back_to_albums"
+        };
+        if ui.button(self.tr(back_key)).clicked() {
+            self.selected_album = None;
+            return;
+        }
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(self.album_label(key)).strong());
+        if let Some(artist) = key.artist.as_deref() {
+            ui.label(egui::RichText::new(artist).weak());
+        }
+        ui.add_space(8.0);
+        self.index
+            .ensure_album_rows(key, &self.search, self.sort_ascending);
+        let total = self.index.album_rows().len();
+        if total == 0 {
+            ui.label(self.tr("search.no_results"));
+            return;
+        }
+        self.show_track_rows(ui, section, true, RowSource::Album, total);
+    }
+
+    /// The virtualized album list, either every album or one artist's albums.
+    fn show_album_rows(&mut self, ui: &mut egui::Ui, source: AlbumSource, total: usize) {
+        let row_height = ui.spacing().interact_size.y;
+        let row_step = row_height + ui.spacing().item_spacing.y;
+        egui::ScrollArea::vertical().show_rows(ui, row_height, total, |ui, range| {
+            for position in range {
+                let top = ui.cursor().min.y;
+                let group = match source {
+                    AlbumSource::All => self.index.album_at(position).cloned(),
+                    AlbumSource::Artist => self
+                        .index
+                        .artist_albums()
+                        .get(position)
+                        .and_then(|&album| self.index.album_at(album))
+                        .cloned(),
+                };
+                if let Some(group) = group {
                     self.show_album_row(ui, &group);
                 }
                 let used = ui.cursor().min.y - top;
@@ -980,6 +1078,40 @@ impl LibraryApp {
                     (1.0, egui::Color32::GRAY.linear_multiply(0.25)),
                 );
             }
+        });
+    }
+
+    fn show_artist_row(&mut self, ui: &mut egui::Ui, group: &ArtistGroup) {
+        let label = self.artist_label(&group.key);
+        let albums = group.albums.len();
+        let tracks = group.tracks;
+        let id = format!("artist|{}", group.key.name.as_deref().unwrap_or_default());
+        ui.push_id(id, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(egui::RichText::new(label.as_str()).strong())
+                    .on_hover_text(self.tr("hint.open_artist"))
+                    .clicked()
+                {
+                    self.selected_artist = Some(group.key.clone());
+                    self.selected_album = None;
+                    self.editing = None;
+                }
+                let album_text =
+                    l10n::trf(self.locale, "artist.album_count", &[&albums.to_string()]);
+                ui.label(egui::RichText::new(album_text).small().weak());
+                let track_text =
+                    l10n::trf(self.locale, "album.track_count", &[&tracks.to_string()]);
+                ui.label(egui::RichText::new(track_text).small().weak());
+                if ui
+                    .button(self.tr("button.play"))
+                    .on_hover_text(self.tr("hint.play_artist"))
+                    .clicked()
+                {
+                    let positions = group.albums.clone();
+                    self.play_artist(&positions);
+                }
+            });
         });
     }
 
@@ -1036,6 +1168,13 @@ impl LibraryApp {
         }
     }
 
+    fn artist_label(&self, key: &ArtistKey) -> String {
+        match key.name.as_deref() {
+            Some(name) if !name.trim().is_empty() => name.to_string(),
+            _ => self.tr("artist.unknown").to_string(),
+        }
+    }
+
     /// Total length of an album, or nothing until every track's length is known, so a
     /// partial figure is never presented as the real one.
     fn album_duration(&self, tracks: &[usize]) -> Option<Duration> {
@@ -1072,6 +1211,17 @@ impl LibraryApp {
         self.queue.play_now(first.clone());
         domain::push_history(&mut self.history, first.clone());
         self.dirty = true;
+    }
+
+    /// Queue every album of an artist, in album order then track order.
+    fn play_artist(&mut self, album_positions: &[usize]) {
+        let mut tracks = Vec::new();
+        for &position in album_positions {
+            if let Some(album) = self.index.album_at(position) {
+                tracks.extend(album.tracks.iter().copied());
+            }
+        }
+        self.play_album(&tracks);
     }
 
     /// Entries for a shortcut view, newest or most recent first, with files that
@@ -1921,13 +2071,13 @@ mod tests {
     fn album_library() -> (tempfile::TempDir, LibraryApp) {
         let dir = tempfile::tempdir().unwrap();
         let mut files = Vec::new();
-        for (name, album, track) in [
-            ("lead.wav", "Test Album", "1/2"),
-            ("closer.wav", "Test Album", "2/2"),
-            ("loose.wav", "", ""),
+        for (name, album, track, artist) in [
+            ("lead.wav", "Test Album", "1/2", "Test Artist"),
+            ("closer.wav", "Test Album", "2/2", "Test Artist"),
+            ("loose.wav", "", "", "Other Act"),
         ] {
             let path = dir.path().join(name);
-            let mut tags = vec![("INAM", name)];
+            let mut tags = vec![("INAM", name), ("IART", artist)];
             if !album.is_empty() {
                 tags.push(("IPRD", album));
                 tags.push(("IPRT", track));
@@ -1975,6 +2125,61 @@ mod tests {
         assert_eq!(
             app.index.row(rows[1]).map(|row| row.title.as_str()),
             Some("closer.wav")
+        );
+    }
+
+    #[test]
+    fn the_artists_view_drills_from_artist_to_album_to_track() {
+        let (_dir, mut app) = album_library();
+        app.music_view = MusicView::Artists;
+        app.sort_ascending = true;
+        draw_list(&mut app, LibrarySection::Music);
+        let names: Vec<Option<&str>> = app
+            .index
+            .artists()
+            .iter()
+            .map(|artist| artist.key.name.as_deref())
+            .collect();
+        assert_eq!(names, vec![Some("Other Act"), Some("Test Artist")]);
+        assert_eq!(app.index.artists()[1].tracks, 2);
+
+        app.selected_artist = Some(app.index.artists()[1].key.clone());
+        draw_list(&mut app, LibrarySection::Music);
+        let albums = app.index.artist_albums().to_vec();
+        assert_eq!(albums.len(), 1, "only this artist's album");
+        assert_eq!(
+            albums
+                .first()
+                .and_then(|&position| app.index.album_at(position))
+                .and_then(|album| album.key.album.as_deref()),
+            Some("Test Album")
+        );
+
+        app.selected_album = albums
+            .first()
+            .and_then(|&position| app.index.album_at(position))
+            .map(|album| album.key.clone());
+        draw_list(&mut app, LibrarySection::Music);
+        let rows = app.index.album_rows().to_vec();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            app.index.row(rows[0]).map(|row| row.title.as_str()),
+            Some("lead.wav")
+        );
+    }
+
+    #[test]
+    fn unnamed_artist_reads_as_unknown() {
+        let (_dir, app) = album_library();
+        assert_eq!(
+            app.artist_label(&ArtistKey { name: None }),
+            "Unknown artist"
+        );
+        assert_eq!(
+            app.artist_label(&ArtistKey {
+                name: Some("  ".to_string())
+            }),
+            "Unknown artist"
         );
     }
 
