@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -11,6 +11,7 @@ use crate::domain::LibrarySection;
 use crate::l10n::{self, Locale};
 use crate::library_index::{AlbumGroup, AlbumKey, ArtistGroup, ArtistKey, LibraryIndex};
 use crate::media;
+use crate::media::artwork::ArtSource;
 use crate::storage;
 use crate::storage::{MetadataOverride, PositionEntry};
 use playback::{Playback, UpNext};
@@ -20,6 +21,17 @@ use storage::LibraryData;
 /// How often finished metadata reads are folded into the lists. Each fold re-sorts the
 /// visible rows, so draining every frame would cost more than the reads themselves.
 const METADATA_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Covers kept in memory at once. Only rows on screen are requested, but browsing a large
+/// library would otherwise grow the cache without limit.
+const ARTWORK_CACHE_LIMIT: usize = 192;
+
+/// Height of an album or artist row, and of the cover drawn inside it.
+const GROUP_ROW_HEIGHT: f32 = 52.0;
+const COVER_SIZE: f32 = 44.0;
+
+/// Cover shown above an opened album.
+const ALBUM_HEADER_COVER: f32 = 96.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum QuickView {
@@ -112,6 +124,14 @@ pub struct LibraryApp {
     pub music_view: MusicView,
     pub selected_album: Option<AlbumKey>,
     pub selected_artist: Option<ArtistKey>,
+    /// Decoded covers by source; `None` means the source holds no usable image.
+    pub artwork: HashMap<ArtSource, Option<egui::TextureHandle>>,
+    /// Insertion order of `artwork`, used to drop the oldest covers.
+    pub artwork_order: VecDeque<ArtSource>,
+    pub artwork_requested: HashSet<ArtSource>,
+    pub artwork_pending: Vec<ArtSource>,
+    pub artwork_queue: Arc<Mutex<media::artwork::ArtworkQueue>>,
+    pub artwork_worker: Option<thread::JoinHandle<()>>,
     /// Bumped whenever the files or metadata overrides in the library change.
     pub library_generation: u64,
     pub status: Option<String>,
@@ -1002,7 +1022,7 @@ impl LibraryApp {
             ui.label(self.tr("search.no_results"));
             return;
         }
-        let row_height = ui.spacing().interact_size.y;
+        let row_height = GROUP_ROW_HEIGHT;
         let row_step = row_height + ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical().show_rows(ui, row_height, total, |ui, range| {
             for position in range {
@@ -1034,10 +1054,24 @@ impl LibraryApp {
             return;
         }
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(self.album_label(key)).strong());
-        if let Some(artist) = key.artist.as_deref() {
-            ui.label(egui::RichText::new(artist).weak());
-        }
+        let tracks = self
+            .index
+            .album_groups()
+            .iter()
+            .find(|album| album.key == *key)
+            .map(|album| album.tracks.clone())
+            .unwrap_or_default();
+        let source = self.album_art_source(&tracks);
+        ui.horizontal(|ui| {
+            self.show_artwork(ui, source, ALBUM_HEADER_COVER);
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(self.album_label(key)).strong());
+                if let Some(artist) = key.artist.as_deref() {
+                    ui.label(egui::RichText::new(artist).weak());
+                }
+            });
+        });
         ui.add_space(8.0);
         self.index
             .ensure_album_rows(key, &self.search, self.sort_ascending);
@@ -1051,7 +1085,7 @@ impl LibraryApp {
 
     /// The virtualized album list, either every album or one artist's albums.
     fn show_album_rows(&mut self, ui: &mut egui::Ui, source: AlbumSource, total: usize) {
-        let row_height = ui.spacing().interact_size.y;
+        let row_height = GROUP_ROW_HEIGHT;
         let row_step = row_height + ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical().show_rows(ui, row_height, total, |ui, range| {
             for position in range {
@@ -1088,6 +1122,9 @@ impl LibraryApp {
         let id = format!("artist|{}", group.key.name.as_deref().unwrap_or_default());
         ui.push_id(id, |ui| {
             ui.horizontal(|ui| {
+                let source = self.artist_art_source(group);
+                self.show_artwork(ui, source, COVER_SIZE);
+                ui.add_space(4.0);
                 if ui
                     .button(egui::RichText::new(label.as_str()).strong())
                     .on_hover_text(self.tr("hint.open_artist"))
@@ -1126,6 +1163,9 @@ impl LibraryApp {
         );
         ui.push_id(id, |ui| {
             ui.horizontal(|ui| {
+                let source = self.album_art_source(&group.tracks);
+                self.show_artwork(ui, source, COVER_SIZE);
+                ui.add_space(4.0);
                 if ui
                     .button(egui::RichText::new(label.as_str()).strong())
                     .on_hover_text(self.tr("hint.open_album"))
@@ -1222,6 +1262,160 @@ impl LibraryApp {
             }
         }
         self.play_album(&tracks);
+    }
+
+    /// Where an album's cover lives: a picture embedded in one of its tracks, otherwise an
+    /// image file in the folder. Returns nothing while the tag pass has not read the tracks
+    /// yet, so an embedded cover is not missed in favour of a folder image.
+    fn album_art_source(&self, tracks: &[usize]) -> Option<ArtSource> {
+        let mut unread = false;
+        let mut folder = None;
+        for &index in tracks {
+            let Some(path) = self.index.row(index).map(|row| row.path.clone()) else {
+                continue;
+            };
+            if folder.is_none() {
+                folder = path.parent().map(|folder| folder.to_path_buf());
+            }
+            match self.metadata_cache.get(&path) {
+                Some(Some(metadata)) if metadata.artwork => {
+                    return Some(ArtSource::Embedded(path));
+                }
+                Some(_) => {}
+                None => unread = true,
+            }
+        }
+        if unread {
+            return None;
+        }
+        folder
+            .as_deref()
+            .and_then(media::artwork::sidecar_in)
+            .map(ArtSource::File)
+    }
+
+    /// Cover for a group of rows, falling back to the artist's first album.
+    fn artist_art_source(&self, artist: &ArtistGroup) -> Option<ArtSource> {
+        for &position in &artist.albums {
+            if let Some(album) = self.index.album_at(position)
+                && let Some(source) = self.album_art_source(&album.tracks)
+            {
+                return Some(source);
+            }
+        }
+        None
+    }
+
+    /// Cached texture for a source, queueing a decode when it is not known yet. `None`
+    /// means still loading; `Some(None)` means there is no cover to show.
+    fn artwork_texture(&mut self, source: &ArtSource) -> Option<Option<egui::TextureHandle>> {
+        if let Some(cached) = self.artwork.get(source) {
+            return Some(cached.clone());
+        }
+        if self.artwork_requested.insert(source.clone()) {
+            self.artwork_pending.push(source.clone());
+        }
+        None
+    }
+
+    fn submit_artwork(&mut self) {
+        if self.artwork_pending.is_empty() {
+            return;
+        }
+        let needs_worker = self
+            .artwork_worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished());
+        if needs_worker {
+            let queue = self.artwork_queue.clone();
+            self.artwork_worker = thread::Builder::new()
+                .name("artwork".to_string())
+                .spawn(move || {
+                    media::artwork::serve_artwork(queue);
+                })
+                .ok();
+        }
+        if let Ok(mut queue) = self.artwork_queue.lock() {
+            queue.jobs.extend(self.artwork_pending.drain(..));
+        }
+    }
+
+    fn poll_artwork(&mut self, ctx: &egui::Context) {
+        let results: Vec<(ArtSource, Option<media::artwork::Thumbnail>)> = {
+            let Ok(mut queue) = self.artwork_queue.lock() else {
+                return;
+            };
+            queue.done.drain(..).collect()
+        };
+        if results.is_empty() {
+            return;
+        }
+        for (source, cover) in results {
+            let texture = cover.map(|cover| {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [cover.width, cover.height],
+                    &cover.rgba,
+                );
+                ctx.load_texture(
+                    format!("artwork:{}", self.artwork.len()),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+            self.artwork_requested.remove(&source);
+            self.remember_artwork(source, texture.clone());
+        }
+        ctx.request_repaint();
+    }
+
+    /// Keep the cover cache bounded; covers are only needed for what is on screen, but a
+    /// long browse through a big library would otherwise grow without limit.
+    fn remember_artwork(&mut self, source: ArtSource, texture: Option<egui::TextureHandle>) {
+        if self.artwork.len() >= ARTWORK_CACHE_LIMIT
+            && !self.artwork.contains_key(&source)
+            && let Some(oldest) = self.artwork_order.pop_front()
+        {
+            self.artwork.remove(&oldest);
+            self.artwork_requested.remove(&oldest);
+        }
+        if !self.artwork.contains_key(&source) {
+            self.artwork_order.push_back(source.clone());
+        }
+        self.artwork.insert(source, texture);
+    }
+
+    /// Reserve and draw a cover slot. The box is allocated even while the decode is pending
+    /// or when there is no cover, so virtualized rows keep a fixed height.
+    fn show_artwork(&mut self, ui: &mut egui::Ui, source: Option<ArtSource>, box_size: f32) {
+        let slot = egui::vec2(box_size, box_size);
+        let texture = source
+            .and_then(|source| self.artwork_texture(&source))
+            .flatten();
+        match texture {
+            Some(handle) => {
+                let [width, height] = handle.size();
+                let scale = (box_size / width as f32)
+                    .min(box_size / height as f32)
+                    .min(1.0);
+                let size = egui::vec2(width as f32 * scale, height as f32 * scale);
+                let offset = (slot - size) * 0.5;
+                ui.add_space(offset.y.max(0.0));
+                let cursor = ui.cursor().min;
+                ui.put(
+                    egui::Rect::from_min_size(cursor + egui::vec2(offset.x.max(0.0), 0.0), size),
+                    egui::Image::from_texture(&handle),
+                );
+            }
+            None => {
+                let (rect, _) = ui.allocate_exact_size(slot, egui::Sense::hover());
+                ui.painter().rect_stroke(
+                    rect.shrink(1.0),
+                    2.0,
+                    egui::Stroke::new(1.0, egui::Color32::GRAY.linear_multiply(0.35)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
     }
 
     /// Entries for a shortcut view, newest or most recent first, with files that
@@ -1703,6 +1897,10 @@ impl eframe::App for LibraryApp {
         ui.ctx().set_visuals(egui::Visuals::dark());
         if self.playback.current_path().is_some() || self.scanning || self.video.is_playing() {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if self.metadata_indexing || !self.artwork_requested.is_empty() {
+            // The metadata and artwork workers deliver between user events. Without a
+            // scheduled repaint the library would only update on the next click or key.
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
 
         // Handle drag-and-drop of files and folders
@@ -1749,6 +1947,7 @@ impl eframe::App for LibraryApp {
 
         self.poll_scan_result();
         self.poll_metadata_index();
+        self.poll_artwork(ui.ctx());
         self.start_metadata_index();
         self.sync_index();
         self.video.update(ui.ctx());
@@ -1853,6 +2052,9 @@ impl eframe::App for LibraryApp {
                 }
             });
 
+        // Covers are requested while rows are drawn and sent out afterwards, so the worker
+        // only ever sees the images the last frame actually asked for.
+        self.submit_artwork();
         self.save_if_needed();
     }
 }
@@ -1860,6 +2062,7 @@ impl eframe::App for LibraryApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn app_with_music(count: usize) -> LibraryApp {
         LibraryApp {
@@ -2201,5 +2404,276 @@ mod tests {
             .unwrap()
             .duration = None;
         assert_eq!(app.album_duration(&album), None);
+    }
+
+    #[test]
+    fn an_embedded_picture_wins_over_a_folder_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("01.wav");
+        media::metadata::write_wav(&track, &[("IPRD", "Test Album")]);
+        // A folder image exists, but the file says it carries its own picture.
+        fs::write(dir.path().join("cover.jpg"), b"whatever").unwrap();
+
+        let mut app = LibraryApp {
+            music_files: vec![track.clone()],
+            ..Default::default()
+        };
+        app.metadata_cache.insert(
+            track.clone(),
+            Some(media::metadata::TrackMetadata {
+                artwork: true,
+                ..Default::default()
+            }),
+        );
+        app.sync_index();
+        assert_eq!(
+            app.album_art_source(&[0]),
+            Some(ArtSource::Embedded(track.clone()))
+        );
+    }
+
+    #[test]
+    fn a_folder_image_is_used_when_the_file_has_no_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("01.wav");
+        media::metadata::write_wav(&track, &[("IPRD", "Test Album")]);
+        let cover = dir.path().join("cover.jpg");
+        fs::write(&cover, b"whatever").unwrap();
+
+        let mut app = LibraryApp {
+            music_files: vec![track.clone()],
+            ..Default::default()
+        };
+        app.metadata_cache.insert(
+            track.clone(),
+            Some(media::metadata::TrackMetadata::default()),
+        );
+        app.sync_index();
+        assert_eq!(app.album_art_source(&[0]), Some(ArtSource::File(cover)));
+    }
+
+    #[test]
+    fn cover_lookup_waits_until_the_tags_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("01.wav");
+        media::metadata::write_wav(&track, &[("IPRD", "Test Album")]);
+        fs::write(dir.path().join("cover.jpg"), b"whatever").unwrap();
+
+        let mut app = LibraryApp {
+            music_files: vec![track.clone()],
+            ..Default::default()
+        };
+        app.sync_index();
+        // Nothing is known yet, so guessing from the folder could hide an embedded cover.
+        assert_eq!(app.album_art_source(&[0]), None);
+    }
+
+    #[test]
+    fn artwork_is_requested_once_and_decodes_into_a_texture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover.png");
+        image::RgbaImage::from_pixel(40, 40, image::Rgba([7, 7, 7, 255]))
+            .save(&path)
+            .unwrap();
+        let source = ArtSource::File(path.clone());
+
+        let mut app = LibraryApp::default();
+        assert!(app.artwork_texture(&source).is_none());
+        assert_eq!(app.artwork_pending, vec![source.clone()]);
+        // A second ask in the same frame must not queue a second decode.
+        assert!(app.artwork_texture(&source).is_none());
+        assert_eq!(app.artwork_pending.len(), 1);
+
+        let cover = media::artwork::thumbnail(&fs::read(&path).unwrap()).unwrap();
+        app.artwork_pending.clear();
+        app.artwork_queue
+            .lock()
+            .unwrap()
+            .done
+            .push_back((source.clone(), Some(cover)));
+        egui::__run_test_ui(|ui| {
+            app.poll_artwork(ui.ctx());
+        });
+        assert_eq!(
+            app.artwork
+                .get(&source)
+                .map(|cached| cached.as_ref().map(|t| t.size())),
+            Some(Some([40usize, 40usize]))
+        );
+        assert!(
+            !app.artwork_requested.contains(&source),
+            "a resolved cover must stop being requested"
+        );
+    }
+
+    #[test]
+    fn album_rows_draw_a_cached_cover() {
+        let (dir, mut app) = album_library();
+        app.music_view = MusicView::Albums;
+        app.sort_ascending = true;
+        let art = dir.path().join("cover.png");
+        image::RgbaImage::from_pixel(60, 40, image::Rgba([1, 2, 3, 255]))
+            .save(&art)
+            .unwrap();
+
+        // The album's tracks report embedded art, so that is the source the row asks for.
+        for path in &app.music_files {
+            if let Some(Some(metadata)) = app.metadata_cache.get_mut(path) {
+                metadata.artwork = true;
+            }
+        }
+        app.sync_index();
+        app.index.ensure_albums("", true);
+        let tracks = app.index.album_groups()[0].tracks.clone();
+        let source = app
+            .album_art_source(&tracks)
+            .expect("album should have a source");
+
+        egui::__run_test_ui(|ui| {
+            let thumb = media::artwork::thumbnail(&fs::read(&art).unwrap()).unwrap();
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([thumb.width, thumb.height], &thumb.rgba);
+            let handle = ui
+                .ctx()
+                .load_texture("test-cover", image, egui::TextureOptions::LINEAR);
+            app.artwork.insert(source.clone(), Some(handle));
+            app.show_media_section(ui, LibrarySection::Music);
+            // A cached cover must not queue another decode.
+            assert!(!app.artwork_pending.contains(&source));
+        });
+    }
+
+    #[test]
+    fn an_absent_cover_still_reserves_its_box() {
+        let (_dir, mut app) = album_library();
+        let mut advance = 0.0;
+        egui::__run_test_ui(|ui| {
+            ui.horizontal(|ui| {
+                let before = ui.cursor().min.x;
+                app.show_artwork(ui, None, COVER_SIZE);
+                advance = ui.cursor().min.x - before;
+            });
+        });
+        // Virtualized rows rely on a fixed height, so the slot exists even with no art.
+        assert!(
+            advance >= COVER_SIZE,
+            "placeholder advanced only {advance} of {COVER_SIZE}"
+        );
+        assert!(
+            app.artwork_pending.is_empty(),
+            "an absent cover has nothing to fetch"
+        );
+    }
+
+    #[test]
+    fn artwork_cache_stays_bounded() {
+        let mut app = LibraryApp::default();
+        for index in 0..(ARTWORK_CACHE_LIMIT + 20) {
+            app.remember_artwork(
+                ArtSource::File(PathBuf::from(format!("/art/{index}.jpg"))),
+                None,
+            );
+        }
+        assert_eq!(app.artwork.len(), ARTWORK_CACHE_LIMIT);
+        assert_eq!(app.artwork_order.len(), ARTWORK_CACHE_LIMIT);
+        // The oldest covers are dropped first.
+        assert!(
+            !app.artwork
+                .contains_key(&ArtSource::File(PathBuf::from("/art/0.jpg")))
+        );
+        assert!(
+            app.artwork
+                .contains_key(&ArtSource::File(PathBuf::from(format!(
+                    "/art/{}.jpg",
+                    ARTWORK_CACHE_LIMIT + 19
+                ))))
+        );
+    }
+
+    #[test]
+    #[ignore = "manual check against a real library; set ICRAFTMUSIC_SAMPLE_DIR"]
+    fn real_album_covers_resolve_and_decode() {
+        fn audio_in(dir: &Path, files: &mut Vec<PathBuf>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    audio_in(&path, files);
+                } else if matches!(
+                    path.extension()
+                        .and_then(|extension| extension.to_str())
+                        .map(str::to_lowercase)
+                        .as_deref(),
+                    Some("flac" | "mp3" | "m4a" | "aac" | "ogg" | "opus" | "wav")
+                ) {
+                    files.push(path);
+                }
+            }
+        }
+
+        let Some(root) = std::env::var_os("ICRAFTMUSIC_SAMPLE_DIR").map(PathBuf::from) else {
+            eprintln!("ICRAFTMUSIC_SAMPLE_DIR is not set; skipping");
+            return;
+        };
+        let mut files = Vec::new();
+        audio_in(&root, &mut files);
+        files.sort();
+        assert!(!files.is_empty(), "no audio files under {}", root.display());
+
+        let mut app = LibraryApp {
+            music_files: files.clone(),
+            music_view: MusicView::Albums,
+            ..Default::default()
+        };
+        // Read tags through the same call the background pass uses, so the album grouping
+        // and the embedded-art hint both come from production code.
+        for path in &files {
+            app.metadata_cache
+                .insert(path.clone(), media::metadata::read_metadata(path).ok());
+        }
+        app.sync_index();
+        assert!(app.index.ensure_albums("", true));
+
+        let mut covers = 0;
+        let mut decoded = 0;
+        for group in app.index.album_groups() {
+            let Some(source) = app.album_art_source(&group.tracks) else {
+                continue;
+            };
+            covers += 1;
+            let bytes = source.load();
+            let thumbnail = bytes.as_deref().and_then(media::artwork::thumbnail);
+            if thumbnail.is_some() {
+                decoded += 1;
+            }
+            println!(
+                "  {:?} by {:?}: {} tracks, cover {}",
+                group.key.album,
+                group.key.artist,
+                group.tracks.len(),
+                match (&source, &thumbnail) {
+                    (ArtSource::Embedded(_), Some(thumb)) => {
+                        format!("embedded, {}x{}", thumb.width, thumb.height)
+                    }
+                    (ArtSource::File(_), Some(thumb)) => {
+                        format!("folder image, {}x{}", thumb.width, thumb.height)
+                    }
+                    (ArtSource::Embedded(_), None) => "embedded but undecodable".to_string(),
+                    (ArtSource::File(_), None) => "folder image but undecodable".to_string(),
+                }
+            );
+        }
+
+        println!(
+            "{} files, {} albums, {covers} covers found, {decoded} decoded",
+            files.len(),
+            app.index.album_groups().len()
+        );
+        let albums = app.index.album_groups().len();
+        assert!(albums > 0, "no albums were grouped");
+        assert_eq!(covers, albums, "every album should have a cover");
+        assert_eq!(decoded, covers, "every cover should decode to a thumbnail");
     }
 }

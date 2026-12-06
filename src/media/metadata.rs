@@ -34,6 +34,9 @@ pub struct TrackMetadata {
     pub channels: Option<u16>,
     pub codec: Option<String>,
     pub tags: FileTags,
+    /// The file carries an embedded picture. Only presence is recorded here; the bytes are
+    /// read on demand so a large library does not hold every cover in memory.
+    pub artwork: bool,
 }
 
 impl TrackMetadata {
@@ -78,6 +81,7 @@ pub fn read_metadata(path: &Path) -> Result<TrackMetadata, String> {
         let view = log.metadata();
         if let Some(revision) = view.current() {
             apply_tags(&mut metadata, revision);
+            metadata.artwork |= has_picture(revision);
         }
     }
 
@@ -103,9 +107,18 @@ pub fn read_metadata(path: &Path) -> Result<TrackMetadata, String> {
     let view = format.metadata();
     if let Some(revision) = view.current() {
         apply_tags(&mut metadata, revision);
+        metadata.artwork |= has_picture(revision);
     }
 
     Ok(metadata)
+}
+
+/// A picture block counts as artwork only when it carries bytes.
+fn has_picture(revision: &MetadataRevision) -> bool {
+    revision
+        .visuals()
+        .iter()
+        .any(|visual| !visual.data.is_empty())
 }
 
 /// Copy recognized tags into the metadata, leaving values already found alone so a tag
@@ -239,6 +252,7 @@ mod tests {
     };
     use std::{
         fs,
+        path::{Path, PathBuf},
         sync::{Arc, Mutex},
     };
 
@@ -328,6 +342,107 @@ mod tests {
         assert_eq!(parse_year("05/04/1988"), Some(1988));
         assert_eq!(parse_year("88"), None);
         assert_eq!(parse_year(""), None);
+    }
+
+    #[test]
+    #[ignore = "manual check against a real library; set ICRAFTMUSIC_SAMPLE_DIR"]
+    fn reports_tag_and_artwork_coverage_for_a_real_library() {
+        use crate::media::artwork;
+
+        fn audio_in(dir: &Path, files: &mut Vec<PathBuf>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    audio_in(&path, files);
+                } else if matches!(
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(str::to_lowercase)
+                        .as_deref(),
+                    Some("flac" | "mp3" | "m4a" | "aac" | "ogg" | "opus" | "wav")
+                ) {
+                    files.push(path);
+                }
+            }
+        }
+
+        let Some(root) = std::env::var_os("ICRAFTMUSIC_SAMPLE_DIR").map(PathBuf::from) else {
+            eprintln!("ICRAFTMUSIC_SAMPLE_DIR is not set; skipping");
+            return;
+        };
+        let mut files = Vec::new();
+        audio_in(&root, &mut files);
+        files.sort();
+
+        let mut read = 0;
+        let mut failed = 0;
+        let mut titled = 0;
+        let mut artist = 0;
+        let mut album = 0;
+        let mut year = 0;
+        let mut track = 0;
+        let mut embedded_art = 0;
+        let mut sidecar_art = 0;
+        let mut decoded = 0;
+        let mut decode_failed = 0;
+        let mut samples: Vec<(PathBuf, TrackMetadata, Option<usize>)> = Vec::new();
+
+        for path in &files {
+            let Ok(metadata) = read_metadata(path) else {
+                failed += 1;
+                continue;
+            };
+            read += 1;
+            titled += usize::from(metadata.tags.title.is_some());
+            artist += usize::from(metadata.tags.artist.is_some());
+            album += usize::from(metadata.tags.album.is_some());
+            year += usize::from(metadata.tags.year.is_some());
+            track += usize::from(metadata.tags.track.is_some());
+
+            let bytes = artwork::embedded(path);
+            embedded_art += usize::from(bytes.is_some());
+            if artwork::sidecar_in(path.parent().unwrap_or(Path::new("."))).is_some() {
+                sidecar_art += 1;
+            }
+            if let Some(bytes) = &bytes {
+                match artwork::thumbnail(bytes) {
+                    Some(_) => decoded += 1,
+                    None => decode_failed += 1,
+                }
+            }
+            if samples.len() < 3 {
+                samples.push((path.clone(), metadata, bytes.map(|bytes| bytes.len())));
+            }
+        }
+
+        println!("sample root: {}", root.display());
+        println!(
+            "files {read} read, {failed} unreadable; title {titled}, artist {artist}, \
+             album {album}, year {year}, track {track}"
+        );
+        println!(
+            "embedded art {embedded_art}, decoded {decoded}, decode failed {decode_failed}, \
+             folder images beside {sidecar_art} files"
+        );
+        for (path, metadata, bytes) in samples {
+            println!(
+                "  {}: {:?} / {:?} / {:?} art={bytes:?} duration={:?}",
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("?"),
+                metadata.tags.title,
+                metadata.tags.artist,
+                metadata.tags.album,
+                metadata.duration,
+            );
+        }
+        assert!(
+            read > 0,
+            "no readable audio files found under the sample dir"
+        );
     }
 
     #[test]
