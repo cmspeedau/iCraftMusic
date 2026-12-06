@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -9,6 +9,7 @@ use eframe::egui;
 use crate::domain;
 use crate::domain::LibrarySection;
 use crate::l10n::{self, Locale};
+use crate::library_index::LibraryIndex;
 use crate::media;
 use crate::storage;
 use crate::storage::{MetadataOverride, PositionEntry};
@@ -71,6 +72,10 @@ pub struct LibraryApp {
     pub locale: Locale,
     pub quick_view: Option<QuickView>,
     pub editing: Option<EditDraft>,
+    /// Cached rows and lookups for the lists, rebuilt only when contents change.
+    pub index: LibraryIndex,
+    /// Bumped whenever the files or metadata overrides in the library change.
+    pub library_generation: u64,
     pub status: Option<String>,
     pub error: Option<String>,
     pub storage_error: Option<String>,
@@ -134,6 +139,42 @@ impl LibraryApp {
 
     fn is_audio_section(section: LibrarySection) -> bool {
         matches!(section, LibrarySection::Music | LibrarySection::Podcasts)
+    }
+
+    /// Record a change to library contents: persist it and invalidate the cached
+    /// lists that are derived from those contents.
+    fn mark_contents_changed(&mut self) {
+        self.dirty = true;
+        self.library_generation += 1;
+    }
+
+    fn sync_index(&mut self) {
+        let section = self.selected_section;
+        let generation = self.library_generation;
+        self.index.sync(
+            section,
+            generation,
+            [
+                &self.music_files,
+                &self.movie_files,
+                &self.tv_files,
+                &self.podcast_files,
+            ],
+            &self.overrides,
+        );
+    }
+
+    /// Read duration once per file and keep it for the session, so a list only
+    /// pays for the files it actually shows.
+    fn cached_duration(&mut self, path: &Path) -> Option<Duration> {
+        if !self.metadata_cache.contains_key(path) {
+            let metadata = media::metadata::read_metadata(path).ok();
+            self.metadata_cache.insert(path.to_path_buf(), metadata);
+        }
+        self.metadata_cache
+            .get(path)
+            .and_then(|cached| cached.as_ref())
+            .and_then(|metadata| metadata.duration)
     }
 
     fn start_scan(&mut self, ctx: eframe::egui::Context) {
@@ -210,7 +251,7 @@ impl LibraryApp {
                 let target = self.files_for_section_mut(section);
                 target.extend(to_add);
             }
-            self.dirty = true;
+            self.mark_contents_changed();
             if added_count > 0 {
                 self.status = Some(format!("Scan complete: {} new file(s) found.", added_count));
             } else {
@@ -290,7 +331,7 @@ impl LibraryApp {
                 .collect();
             let count = added.len();
             target.extend(added);
-            self.dirty = true;
+            self.mark_contents_changed();
             self.status = Some(format!("Added {count} file(s)."));
         }
     }
@@ -311,7 +352,7 @@ impl LibraryApp {
                         .collect();
                     let count = added.len();
                     target.extend(added);
-                    self.dirty = true;
+                    self.mark_contents_changed();
                     self.status = Some(format!("Added {count} file(s) from folder."));
                 }
                 Err(error) => {
@@ -513,7 +554,7 @@ impl LibraryApp {
     }
 
     fn show_media_section(&mut self, ui: &mut egui::Ui, section: LibrarySection) {
-        let files = self.files_for_section(section).clone();
+        let file_count = self.files_for_section(section).len();
         let is_audio = Self::is_audio_section(section);
 
         // Embedded video surface (like iTunes): when a video is playing, the
@@ -524,7 +565,7 @@ impl LibraryApp {
         }
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} files", files.len()));
+            ui.label(format!("{file_count} files"));
             let sort_key = if self.sort_ascending {
                 "button.sort_asc"
             } else {
@@ -585,7 +626,7 @@ impl LibraryApp {
         });
         ui.add_space(12.0);
 
-        if files.is_empty() {
+        if file_count == 0 {
             self.show_empty_state(ui);
             if is_audio {
                 ui.label("Playback supports local MP3, FLAC, WAV, Ogg/Vorbis, and MP4/M4A audio in this build.");
@@ -595,203 +636,141 @@ impl LibraryApp {
             return;
         }
 
-        let title_of = |path: &PathBuf| -> String {
-            self.overrides
-                .get(path)
-                .and_then(|o| o.title.clone())
-                .unwrap_or_else(|| {
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Unknown file")
-                        .to_string()
-                })
-        };
-
-        let query = self.search.trim().to_lowercase();
-        // Filename matches via the domain helper, plus override-only matches.
-        let mut matched: Vec<(usize, PathBuf)> = domain::filter_tracks(&files, &self.search);
-        if !query.is_empty() {
-            let seen: std::collections::HashSet<usize> = matched.iter().map(|(i, _)| *i).collect();
-            for (i, path) in files.iter().enumerate() {
-                if seen.contains(&i) {
-                    continue;
-                }
-                let ovr = self.overrides.get(path.as_path());
-                let hit = ovr
-                    .and_then(|o| o.title.as_ref())
-                    .is_some_and(|t| t.to_lowercase().contains(&query))
-                    || ovr
-                        .and_then(|o| o.artist.as_ref())
-                        .is_some_and(|a| a.to_lowercase().contains(&query))
-                    || ovr
-                        .and_then(|o| o.album.as_ref())
-                        .is_some_and(|a| a.to_lowercase().contains(&query));
-                if hit {
-                    matched.push((i, path.clone()));
-                }
-            }
-        }
-        let mut visible = matched;
-        visible.sort_by(|a, b| {
-            let at = title_of(&a.1).to_lowercase();
-            let bt = title_of(&b.1).to_lowercase();
-            if self.sort_ascending {
-                at.cmp(&bt)
-            } else {
-                bt.cmp(&at)
-            }
-        });
-
-        if visible.is_empty() {
+        // Search and sort run against cached keys, and only the rows inside the
+        // viewport are built, so the cost of a frame does not grow with the
+        // library.
+        self.index.set_view(&self.search, self.sort_ascending);
+        let total_rows = self.index.view().len();
+        if total_rows == 0 {
             ui.label("No files match this search.");
             return;
         }
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (_index, path) in visible {
-                // Lazily read and cache metadata so the UI stays responsive.
-                if !self.metadata_cache.contains_key(&path) {
-                    let meta = media::metadata::read_metadata(&path).ok();
-                    self.metadata_cache.insert(path.clone(), meta);
-                }
-                let cached = self.metadata_cache.get(&path).cloned().flatten();
-
-                ui.push_id(path.as_os_str(), |ui| {
-                    ui.horizontal(|ui| {
-                        let ovr = self.overrides.get(path.as_path());
-                        if is_audio {
-                            let is_fav = self.favorites.contains(&path);
-                            if ui
-                                .button(if is_fav { "★" } else { "☆" })
-                                .on_hover_text(if is_fav {
-                                    "Remove from favorites"
-                                } else {
-                                    "Add to favorites"
-                                })
-                                .clicked()
-                            {
-                                domain::toggle_favorite(&mut self.favorites, &path);
-                                self.dirty = true;
+        let row_height = ui.spacing().interact_size.y;
+        let row_step = row_height + ui.spacing().item_spacing.y;
+        egui::ScrollArea::vertical().show_rows(ui, row_height, total_rows, |ui, range| {
+            for position in range {
+                let index = self.index.view()[position];
+                let top = ui.cursor().min.y;
+                if let Some(row) = self.index.row(index).cloned() {
+                    let editing_this = self
+                        .editing
+                        .as_ref()
+                        .is_some_and(|draft| draft.path == row.path);
+                    ui.push_id(row.path.as_os_str(), |ui| {
+                        ui.horizontal(|ui| {
+                            if is_audio {
+                                let is_fav = self.favorites.contains(&row.path);
+                                if ui
+                                    .button(if is_fav { "★" } else { "☆" })
+                                    .on_hover_text(if is_fav {
+                                        "Remove from favorites"
+                                    } else {
+                                        "Add to favorites"
+                                    })
+                                    .clicked()
+                                {
+                                    domain::toggle_favorite(&mut self.favorites, &row.path);
+                                    self.dirty = true;
+                                }
                             }
-                        }
-                        let title = ovr.and_then(|o| o.title.clone()).unwrap_or_else(|| {
-                            path.file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or("Unknown file")
-                                .to_string()
-                        });
-                        let artist = ovr.and_then(|o| o.artist.clone());
-                        if let Some(artist) = artist {
-                            ui.label(title);
-                            ui.label(egui::RichText::new(format!("({})", artist)).weak());
-                        } else {
-                            ui.label(title);
-                        }
-                        if let Some(meta) = &cached {
-                            if let Some(duration) = meta.duration {
+                            ui.label(&row.title);
+                            if let Some(artist) = &row.artist {
+                                ui.label(egui::RichText::new(format!("({})", artist)).weak());
+                            }
+                            if let Some(duration) = self.cached_duration(&row.path) {
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "({})",
-                                        crate::domain::format_time(duration)
+                                        domain::format_time(duration)
                                     ))
                                     .small()
                                     .weak(),
                                 );
                             }
-                        }
-                        if is_audio
-                            && ui.button(self.tr("button.play_now")).clicked()
-                            && let Some(real_index) = files.iter().position(|p| p == &path)
-                        {
-                            self.play_track_for_section(section, real_index);
-                        }
-                        if !is_audio && ui.button("Play").clicked() {
-                            self.playing_video = Some(path.clone());
-                            if let Err(error) = self.video.play_file(path.clone(), ui.ctx()) {
-                                self.error = Some(error);
-                                self.playing_video = None;
-                            } else {
-                                domain::push_history(&mut self.history, path.clone());
-                                self.dirty = true;
+                            if is_audio && ui.button(self.tr("button.play_now")).clicked() {
+                                // Row numbers match the section's own file order.
+                                self.play_track_for_section(section, index);
                             }
-                        }
-                        if is_audio && ui.button(self.tr("button.add_to_up_next")).clicked() {
-                            self.queue.enqueue(path.clone());
-                            self.dirty = true;
-                        }
-                        if is_audio
-                            && !self.playlists.is_empty()
-                            && ui.button(self.tr("button.add_to_playlist")).clicked()
-                        {
-                            let target = self.selected_playlist.unwrap_or(0);
-                            if let Some(pl) = self.playlists.get_mut(target) {
-                                if !pl.tracks.contains(&path.to_string_lossy().into_owned()) {
-                                    pl.tracks.push(path.to_string_lossy().into_owned());
+                            if !is_audio && ui.button(self.tr("button.play")).clicked() {
+                                self.playing_video = Some(row.path.clone());
+                                if let Err(error) = self.video.play_file(row.path.clone(), ui.ctx())
+                                {
+                                    self.error = Some(error);
+                                    self.playing_video = None;
+                                } else {
+                                    domain::push_history(&mut self.history, row.path.clone());
                                     self.dirty = true;
                                 }
                             }
-                        }
-                        let editing_this = self.editing.as_ref().is_some_and(|d| d.path == path);
-                        let edit_label = if editing_this {
-                            self.tr("button.close_edit")
-                        } else {
-                            self.tr("button.edit")
-                        };
-                        if ui.button(edit_label).clicked() {
-                            if self.editing.as_ref().is_some_and(|d| d.path == path) {
-                                self.editing = None;
-                            } else {
-                                let ovr = self.overrides.get(path.as_path());
-                                self.editing = Some(EditDraft {
-                                    path: path.clone(),
-                                    title: ovr.and_then(|o| o.title.clone()).unwrap_or_default(),
-                                    artist: ovr.and_then(|o| o.artist.clone()).unwrap_or_default(),
-                                    album: ovr.and_then(|o| o.album.clone()).unwrap_or_default(),
-                                    genre: ovr.and_then(|o| o.genre.clone()).unwrap_or_default(),
-                                    year: ovr
-                                        .and_then(|o| o.year)
-                                        .map(|y| y.to_string())
-                                        .unwrap_or_default(),
-                                });
+                            if is_audio && ui.button(self.tr("button.add_to_up_next")).clicked() {
+                                self.queue.enqueue(row.path.clone());
+                                self.dirty = true;
                             }
-                        }
+                            if is_audio
+                                && !self.playlists.is_empty()
+                                && ui.button(self.tr("button.add_to_playlist")).clicked()
+                            {
+                                let target = self.selected_playlist.unwrap_or(0);
+                                if let Some(playlist) = self.playlists.get_mut(target) {
+                                    let track = row.path.to_string_lossy().into_owned();
+                                    if !playlist.tracks.contains(&track) {
+                                        playlist.tracks.push(track);
+                                        self.dirty = true;
+                                    }
+                                }
+                            }
+                            let edit_label = if editing_this {
+                                self.tr("button.close_edit")
+                            } else {
+                                self.tr("button.edit")
+                            };
+                            if ui.button(edit_label).clicked() {
+                                self.editing = if editing_this {
+                                    None
+                                } else {
+                                    Some(self.edit_draft_for(&row.path))
+                                };
+                            }
+                        });
                     });
-                    if self.editing.as_ref().is_some_and(|d| d.path == path) {
-                        self.show_editor(ui);
-                    }
-                    ui.separator();
-                });
+                }
+                // Virtualized rows must stay on a fixed grid, so the metadata
+                // editor is shown under the list instead of inside a row, and the
+                // row divider is painted rather than laid out.
+                let used = ui.cursor().min.y - top;
+                if used < row_step {
+                    ui.add_space(row_step - used);
+                }
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    top + row_height,
+                    (1.0, egui::Color32::GRAY.linear_multiply(0.25)),
+                );
             }
         });
+
+        if self.editing.is_some() {
+            self.show_editor(ui);
+        }
     }
 
-    fn show_quick_view(&mut self, ui: &mut egui::Ui, view: QuickView) {
-        // Build the candidate order for the view.
+    /// Entries for a shortcut view, newest or most recent first, with files that
+    /// left the library and the search filter applied.
+    fn quick_view_paths(&mut self, view: QuickView) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = match view {
             QuickView::Favorites => self.favorites.clone(),
             QuickView::History => self.history.clone(),
             QuickView::RecentlyAdded => {
-                let mut files = self.music_files.clone();
-                files.sort_by(|a, b| {
-                    let ma = a.metadata().and_then(|m| m.modified()).ok();
-                    let mb = b.metadata().and_then(|m| m.modified()).ok();
-                    mb.cmp(&ma)
-                });
-                files
+                let generation = self.library_generation;
+                self.index
+                    .refresh_recently_added(generation, &self.music_files);
+                self.index.recently_added().to_vec()
             }
-        };
-        // Drop entries whose files are no longer in the library and apply search.
-        let all: Vec<PathBuf> = {
-            let mut v = self.music_files.clone();
-            v.extend(self.podcast_files.clone());
-            v.extend(self.movie_files.clone());
-            v.extend(self.tv_files.clone());
-            v
         };
         let query = self.search.trim().to_lowercase();
         paths.retain(|p| {
-            let known = all.contains(p);
-            if !known {
+            if !self.index.contains(p) {
                 return false;
             }
             if query.is_empty() {
@@ -814,6 +793,11 @@ impl LibraryApp {
                     .to_lowercase()
                     .contains(&query)
         });
+        paths
+    }
+
+    fn show_quick_view(&mut self, ui: &mut egui::Ui, view: QuickView) {
+        let paths = self.quick_view_paths(view);
 
         match view {
             QuickView::History => {
@@ -865,16 +849,10 @@ impl LibraryApp {
                                     .to_string()
                             });
                         ui.label(title);
-                        if ui.button(self.tr("button.play")).clicked() {
-                            if let Some(real_index) =
-                                self.music_files.iter().position(|p| p == &path)
-                            {
-                                self.play_track_for_section(LibrarySection::Music, real_index);
-                            } else if let Some(pod_index) =
-                                self.podcast_files.iter().position(|p| p == &path)
-                            {
-                                self.play_track_for_section(LibrarySection::Podcasts, pod_index);
-                            }
+                        if ui.button(self.tr("button.play")).clicked()
+                            && let Some((section, index)) = self.index.audio_position(&path)
+                        {
+                            self.play_track_for_section(section, index);
                         }
                         if view == QuickView::History
                             && ui.button(self.tr("button.remove")).clicked()
@@ -891,11 +869,38 @@ impl LibraryApp {
         });
     }
 
+    /// Prefill the editor from the library override, never from the file itself.
+    fn edit_draft_for(&self, path: &Path) -> EditDraft {
+        let saved = self.overrides.get(path);
+        let text = |field: Option<&String>| -> String { field.cloned().unwrap_or_default() };
+        EditDraft {
+            path: path.to_path_buf(),
+            title: text(saved.and_then(|saved| saved.title.as_ref())),
+            artist: text(saved.and_then(|saved| saved.artist.as_ref())),
+            album: text(saved.and_then(|saved| saved.album.as_ref())),
+            genre: text(saved.and_then(|saved| saved.genre.as_ref())),
+            year: saved
+                .and_then(|saved| saved.year)
+                .map(|year| year.to_string())
+                .unwrap_or_default(),
+        }
+    }
+
     fn show_editor(&mut self, ui: &mut egui::Ui) {
         let mut d = self.editing.clone().unwrap_or_default();
+        ui.add_space(12.0);
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        d.path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("Unknown file"),
+                    )
+                    .strong(),
+                );
                 ui.label(
                     egui::RichText::new("Library metadata (this file is not modified)")
                         .italics()
@@ -944,7 +949,7 @@ impl LibraryApp {
                     } else {
                         self.overrides.insert(d.path.clone(), ovr);
                     }
-                    self.dirty = true;
+                    self.mark_contents_changed();
                 } else if cancel {
                     self.editing = None;
                     return;
@@ -1070,12 +1075,10 @@ impl LibraryApp {
                             .and_then(|name| name.to_str())
                             .unwrap_or("Unknown file");
                         ui.label(title);
-                        if ui.button("Play").clicked() {
-                            if let Some(real_index) =
-                                self.music_files.iter().position(|p| p == &path)
-                            {
-                                self.play_track_for_section(LibrarySection::Music, real_index);
-                            }
+                        if ui.button("Play").clicked()
+                            && let Some((section, index)) = self.index.audio_position(&path)
+                        {
+                            self.play_track_for_section(section, index);
                         }
                         if ui.button("Remove").clicked() {
                             if let Some(pl) = self.playlists.get_mut(index) {
@@ -1256,7 +1259,7 @@ impl eframe::App for LibraryApp {
             let count = added.len();
             files.extend(added);
             if count > 0 {
-                self.dirty = true;
+                self.mark_contents_changed();
                 self.status = Some(format!("Added {count} file(s) from drop."));
             } else {
                 self.status = Some("No supported media files found in dropped items.".to_string());
@@ -1276,6 +1279,7 @@ impl eframe::App for LibraryApp {
         }
 
         self.poll_scan_result();
+        self.sync_index();
         self.video.update(ui.ctx());
 
         egui::Panel::top("top_bar")
@@ -1365,21 +1369,120 @@ impl eframe::App for LibraryApp {
                     ui.add_space(16.0);
                     self.show_media_section(ui, self.selected_section);
                 }
-
-                if let Some(status) = &self.status {
-                    ui.add_space(8.0);
-                    ui.label(status);
-                }
-                if let Some(error) = &self.error {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
-                }
-                if let Some(error) = &self.storage_error {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
-                }
             });
 
         self.save_if_needed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with_music(count: usize) -> LibraryApp {
+        LibraryApp {
+            music_files: (0..count)
+                .map(|index| PathBuf::from(format!("/music/track{index:05}.mp3")))
+                .collect(),
+            sort_ascending: true,
+            ..Default::default()
+        }
+    }
+
+    /// Draw the section list inside a fixed viewport, the way a window does.
+    fn draw_list(app: &mut LibraryApp, section: LibrarySection) {
+        egui::__run_test_ui(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(900.0, 600.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    app.sync_index();
+                    app.show_media_section(ui, section);
+                },
+            );
+        });
+    }
+
+    #[test]
+    fn a_large_list_only_builds_the_rows_on_screen() {
+        let mut app = app_with_music(2_000);
+        draw_list(&mut app, LibrarySection::Music);
+        assert_eq!(app.index.view().len(), 2_000);
+        assert!(
+            app.metadata_cache.len() < 200,
+            "read metadata for {} of the 2000 files",
+            app.metadata_cache.len()
+        );
+    }
+
+    #[test]
+    fn search_narrows_the_list_rows() {
+        let mut app = app_with_music(500);
+        app.search = "track00042".to_string();
+        draw_list(&mut app, LibrarySection::Music);
+        assert_eq!(app.index.view().len(), 1);
+    }
+
+    #[test]
+    fn shortcut_views_hide_files_that_left_the_library() {
+        let mut app = LibraryApp {
+            music_files: vec![PathBuf::from("/music/keep.mp3")],
+            favorites: vec![
+                PathBuf::from("/music/keep.mp3"),
+                PathBuf::from("/music/gone.mp3"),
+            ],
+            ..Default::default()
+        };
+        app.sync_index();
+        assert_eq!(
+            app.quick_view_paths(QuickView::Favorites),
+            vec![PathBuf::from("/music/keep.mp3")]
+        );
+        // A stale entry is hidden, not silently dropped from the saved library.
+        assert_eq!(app.favorites.len(), 2);
+    }
+
+    #[test]
+    fn shortcut_views_apply_the_search_box() {
+        let music_files = vec![
+            PathBuf::from("/music/alpha.mp3"),
+            PathBuf::from("/music/beta.mp3"),
+        ];
+        let mut app = LibraryApp {
+            history: music_files.clone(),
+            search: "beta".to_string(),
+            music_files,
+            ..Default::default()
+        };
+        app.sync_index();
+        assert_eq!(
+            app.quick_view_paths(QuickView::History),
+            vec![PathBuf::from("/music/beta.mp3")]
+        );
+    }
+
+    #[test]
+    fn editing_a_track_does_not_change_its_library_position() {
+        let mut app = app_with_music(3);
+        let path = app.music_files[1].clone();
+        app.overrides.insert(
+            path.clone(),
+            MetadataOverride {
+                path: path.to_string_lossy().into_owned(),
+                title: Some("Aardvark".to_string()),
+                artist: None,
+                album: None,
+                genre: None,
+                year: None,
+            },
+        );
+        app.sync_index();
+        assert_eq!(
+            app.index.audio_position(&path),
+            Some((LibrarySection::Music, 1))
+        );
+        app.search = "aardvark".to_string();
+        draw_list(&mut app, LibrarySection::Music);
+        assert_eq!(app.index.view(), &[1]);
     }
 }

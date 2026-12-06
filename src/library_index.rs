@@ -1,0 +1,474 @@
+//! Cached row data for the library lists.
+//!
+//! Rows, the library-wide path index, and the recently-added order are rebuilt
+//! only when their inputs change, so one frame costs work proportional to the
+//! rows on screen instead of the size of the whole library.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::domain::LibrarySection;
+use crate::storage::MetadataOverride;
+
+/// Entries offered by the "Recently added" shortcut, newest first.
+pub const RECENTLY_ADDED_LIMIT: usize = 100;
+
+#[derive(Clone, Debug)]
+pub struct IndexRow {
+    pub path: PathBuf,
+    pub title: String,
+    pub artist: Option<String>,
+    sort_key: String,
+    search_key: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct CacheKey {
+    section: LibrarySection,
+    generation: u64,
+    counts: [usize; 4],
+}
+
+#[derive(PartialEq, Eq)]
+struct ViewKey {
+    query: String,
+    ascending: bool,
+}
+
+#[derive(Default)]
+pub struct LibraryIndex {
+    /// Row `i` describes file `i` of the synced section, so a row number can be
+    /// used to address that section's own list directly.
+    rows: Vec<IndexRow>,
+    view: Vec<usize>,
+    key: Option<CacheKey>,
+    view_key: Option<ViewKey>,
+    membership: HashSet<PathBuf>,
+    audio_positions: HashMap<PathBuf, (LibrarySection, usize)>,
+    recently_added: Vec<PathBuf>,
+    recently_added_key: Option<(u64, usize)>,
+}
+
+impl LibraryIndex {
+    /// Refresh the cached rows for the section being displayed. Returns true when
+    /// anything was rebuilt.
+    pub fn sync(
+        &mut self,
+        section: LibrarySection,
+        generation: u64,
+        files: [&[PathBuf]; 4],
+        overrides: &HashMap<PathBuf, MetadataOverride>,
+    ) -> bool {
+        let counts = files.map(|list| list.len());
+        let key = CacheKey {
+            section,
+            generation,
+            counts,
+        };
+        if self.key.as_ref() == Some(&key) {
+            return false;
+        }
+
+        self.rows = files[section.ordinal()]
+            .iter()
+            .map(|path| build_row(path.as_path(), overrides.get(path)))
+            .collect();
+        self.membership = files.iter().flat_map(|list| list.iter()).cloned().collect();
+        self.audio_positions.clear();
+        for candidate in [LibrarySection::Music, LibrarySection::Podcasts] {
+            for (index, path) in files[candidate.ordinal()].iter().enumerate() {
+                self.audio_positions
+                    .entry(path.clone())
+                    .or_insert((candidate, index));
+            }
+        }
+        self.view_key = None;
+        self.key = Some(key);
+        true
+    }
+
+    /// Recompute the filtered and sorted row order. Returns true when it changed.
+    pub fn set_view(&mut self, query: &str, ascending: bool) -> bool {
+        let query = query.trim().to_lowercase();
+        let key = ViewKey { query, ascending };
+        if self.view_key.as_ref() == Some(&key) {
+            return false;
+        }
+
+        let mut view: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| key.query.is_empty() || row.search_key.contains(&key.query))
+            .map(|(index, _)| index)
+            .collect();
+        view.sort_by(|a, b| {
+            let (a, b) = (&self.rows[*a].sort_key, &self.rows[*b].sort_key);
+            if ascending { a.cmp(b) } else { b.cmp(a) }
+        });
+        self.view = view;
+        self.view_key = Some(key);
+        true
+    }
+
+    pub fn view(&self) -> &[usize] {
+        &self.view
+    }
+
+    pub fn row(&self, index: usize) -> Option<&IndexRow> {
+        self.rows.get(index)
+    }
+
+    /// Whether the path is still part of the library.
+    pub fn contains(&self, path: &Path) -> bool {
+        self.membership.contains(path)
+    }
+
+    /// Where an audio file lives in the library, for list-independent views.
+    pub fn audio_position(&self, path: &Path) -> Option<(LibrarySection, usize)> {
+        self.audio_positions.get(path).copied()
+    }
+
+    /// Order the music library by modification time, newest first. The scan is
+    /// repeated only when the library changed, because it touches the filesystem.
+    pub fn refresh_recently_added(&mut self, generation: u64, music: &[PathBuf]) -> bool {
+        let key = (generation, music.len());
+        if self.recently_added_key == Some(key) {
+            return false;
+        }
+        let mut stamped: Vec<(SystemTime, PathBuf)> = music
+            .iter()
+            .map(|path| (modification_time(path), path.clone()))
+            .collect();
+        stamped.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        stamped.truncate(RECENTLY_ADDED_LIMIT);
+        self.recently_added = stamped.into_iter().map(|(_, path)| path).collect();
+        self.recently_added_key = Some(key);
+        true
+    }
+
+    pub fn recently_added(&self) -> &[PathBuf] {
+        &self.recently_added
+    }
+}
+
+fn build_row(path: &Path, value: Option<&MetadataOverride>) -> IndexRow {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("Unknown file");
+    let title = value
+        .and_then(|override_| override_.title.clone())
+        .unwrap_or_else(|| file_name.to_string());
+    let artist = value.and_then(|override_| override_.artist.clone());
+    let mut search_key = file_name.to_lowercase();
+    for extra in [
+        title.as_str(),
+        artist.as_deref().unwrap_or_default(),
+        value
+            .and_then(|override_| override_.album.as_deref())
+            .unwrap_or_default(),
+    ] {
+        if !extra.is_empty() {
+            search_key.push(' ');
+            search_key.push_str(&extra.to_lowercase());
+        }
+    }
+    IndexRow {
+        path: path.to_path_buf(),
+        sort_key: title.to_lowercase(),
+        title,
+        artist,
+        search_key,
+    }
+}
+
+fn modification_time(path: &Path) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn path(name: &str) -> PathBuf {
+        PathBuf::from(name)
+    }
+
+    fn override_for(path: &str, title: Option<&str>, artist: Option<&str>) -> MetadataOverride {
+        MetadataOverride {
+            path: path.to_string(),
+            title: title.map(str::to_string),
+            artist: artist.map(str::to_string),
+            album: None,
+            genre: None,
+            year: None,
+        }
+    }
+
+    fn indexed(files: &[PathBuf], overrides: HashMap<PathBuf, MetadataOverride>) -> LibraryIndex {
+        let mut index = LibraryIndex::default();
+        index.sync(LibrarySection::Music, 1, [files, &[], &[], &[]], &overrides);
+        index
+    }
+
+    #[test]
+    fn rows_address_the_section_list_in_order() {
+        let files = [path("/music/a.mp3"), path("/music/b.mp3")];
+        let index = indexed(&files, HashMap::new());
+        assert_eq!(index.row(0).unwrap().path, files[0]);
+        assert_eq!(index.row(1).unwrap().path, files[1]);
+        assert!(index.row(2).is_none());
+    }
+
+    #[test]
+    fn empty_query_shows_every_row() {
+        let files = [path("/music/b.mp3"), path("/music/a.mp3")];
+        let mut index = indexed(&files, HashMap::new());
+        assert!(index.set_view("", true));
+        assert_eq!(index.view(), &[1, 0]);
+    }
+
+    #[test]
+    fn sort_ignores_case_and_can_be_reversed() {
+        let files = [path("/music/Banana.mp3"), path("/music/apple.mp3")];
+        let mut index = indexed(&files, HashMap::new());
+        index.set_view("", true);
+        assert_eq!(index.view(), &[1, 0]);
+        index.set_view("", false);
+        assert_eq!(index.view(), &[0, 1]);
+    }
+
+    #[test]
+    fn search_matches_the_file_name_case_insensitively() {
+        let files = [
+            path("/music/Song One.mp3"),
+            path("/music/Another Track.flac"),
+        ];
+        let mut index = indexed(&files, HashMap::new());
+        index.set_view("  song  ", true);
+        assert_eq!(index.view(), &[0]);
+        index.set_view("zzz", true);
+        assert!(index.view().is_empty());
+    }
+
+    #[test]
+    fn search_matches_artist_and_album_overrides() {
+        let files = [path("/music/track01.mp3"), path("/music/other.mp3")];
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            files[0].clone(),
+            MetadataOverride {
+                path: files[0].to_string_lossy().into_owned(),
+                title: Some("Hidden Title".to_string()),
+                artist: Some("Some Artist".to_string()),
+                album: Some("Debut Album".to_string()),
+                genre: None,
+                year: None,
+            },
+        );
+        let mut index = indexed(&files, overrides);
+        index.set_view("some artist", true);
+        assert_eq!(index.view(), &[0]);
+        index.set_view("debut", true);
+        assert_eq!(index.view(), &[0]);
+        // The override title replaces the file name in the list.
+        assert_eq!(index.row(0).unwrap().title, "Hidden Title");
+    }
+
+    #[test]
+    fn equal_sort_keys_keep_library_order() {
+        let files = [path("/music/song.mp3"), path("/other/song.mp3")];
+        let mut index = indexed(&files, HashMap::new());
+        index.set_view("", true);
+        assert_eq!(index.view(), &[0, 1]);
+    }
+
+    #[test]
+    fn unchanged_inputs_are_not_rebuilt() {
+        let files = [path("/music/a.mp3")];
+        let mut index = LibraryIndex::default();
+        assert!(index.sync(
+            LibrarySection::Music,
+            1,
+            [&files, &[], &[], &[]],
+            &HashMap::new()
+        ));
+        assert!(!index.sync(
+            LibrarySection::Music,
+            1,
+            [&files, &[], &[], &[]],
+            &HashMap::new()
+        ));
+        assert!(index.set_view("a", true));
+        assert!(!index.set_view("a", true));
+    }
+
+    #[test]
+    fn editing_an_override_invalidates_the_rows() {
+        let files = [path("/music/a.mp3")];
+        let mut overrides = HashMap::new();
+        let mut index = LibraryIndex::default();
+        index.sync(
+            LibrarySection::Music,
+            1,
+            [&files, &[], &[], &[]],
+            &overrides,
+        );
+        index.set_view("", true);
+
+        overrides.insert(
+            files[0].clone(),
+            override_for("/music/a.mp3", Some("Zebra"), None),
+        );
+        assert!(index.sync(
+            LibrarySection::Music,
+            2,
+            [&files, &[], &[], &[]],
+            &overrides
+        ));
+        assert_eq!(index.row(0).unwrap().title, "Zebra");
+        index.set_view("zebra", true);
+        assert_eq!(index.view(), &[0]);
+    }
+
+    #[test]
+    fn changing_section_rebuilds_the_rows() {
+        let music = [path("/music/a.mp3")];
+        let movies = [path("/movies/z.mkv"), path("/movies/y.mkv")];
+        let mut index = LibraryIndex::default();
+        index.sync(
+            LibrarySection::Music,
+            1,
+            [&music, &movies, &[], &[]],
+            &HashMap::new(),
+        );
+        index.sync(
+            LibrarySection::Movies,
+            1,
+            [&music, &movies, &[], &[]],
+            &HashMap::new(),
+        );
+        assert_eq!(index.rows.len(), 2);
+        assert_eq!(index.row(0).unwrap().path, movies[0]);
+    }
+
+    #[test]
+    fn membership_covers_every_section() {
+        let music = [path("/music/a.mp3")];
+        let movies = [path("/movies/z.mkv")];
+        let tv = [path("/tv/s01e01.mkv")];
+        let podcasts = [path("/podcasts/ep.mp3")];
+        let mut index = LibraryIndex::default();
+        index.sync(
+            LibrarySection::Music,
+            1,
+            [&music, &movies, &tv, &podcasts],
+            &HashMap::new(),
+        );
+        assert!(index.contains(&path("/tv/s01e01.mkv")));
+        assert!(!index.contains(&path("/music/gone.mp3")));
+    }
+
+    #[test]
+    fn audio_positions_prefer_the_music_section() {
+        let music = [path("/shared/a.mp3"), path("/music/b.mp3")];
+        let podcasts = [path("/shared/a.mp3"), path("/podcasts/p.mp3")];
+        let mut index = LibraryIndex::default();
+        index.sync(
+            LibrarySection::Music,
+            1,
+            [&music, &[], &[], &podcasts],
+            &HashMap::new(),
+        );
+        assert_eq!(
+            index.audio_position(&path("/shared/a.mp3")),
+            Some((LibrarySection::Music, 0))
+        );
+        assert_eq!(
+            index.audio_position(&path("/podcasts/p.mp3")),
+            Some((LibrarySection::Podcasts, 1))
+        );
+        assert_eq!(index.audio_position(&path("/movies/z.mkv")), None);
+    }
+
+    #[test]
+    fn recently_added_is_newest_first_and_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("older.mp3");
+        let newer = dir.path().join("newer.mp3");
+        fs::write(&older, b"a").unwrap();
+        fs::write(&newer, b"b").unwrap();
+        let now = SystemTime::now();
+        set_mtime(&older, now - std::time::Duration::from_secs(600));
+        set_mtime(&newer, now - std::time::Duration::from_secs(60));
+        let music = [newer.clone(), older.clone()];
+
+        let mut index = LibraryIndex::default();
+        assert!(index.refresh_recently_added(1, &music));
+        assert_eq!(index.recently_added(), &[newer, older]);
+        assert!(!index.refresh_recently_added(1, &music));
+        assert!(index.refresh_recently_added(2, &music));
+    }
+
+    #[test]
+    fn recently_added_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut music = Vec::new();
+        for index in 0..(RECENTLY_ADDED_LIMIT + 5) {
+            let file = dir.path().join(format!("track{index}.mp3"));
+            fs::write(&file, b"x").unwrap();
+            set_mtime(
+                &file,
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
+            );
+            music.push(file);
+        }
+
+        let mut index = LibraryIndex::default();
+        index.refresh_recently_added(1, &music);
+        assert_eq!(index.recently_added().len(), RECENTLY_ADDED_LIMIT);
+    }
+
+    #[test]
+    #[ignore = "large-library scaling check; run with cargo test --release -- --ignored"]
+    fn indexing_a_large_library_stays_bounded() {
+        let files: Vec<PathBuf> = (0..50_000)
+            .map(|index| PathBuf::from(format!("/music/artist/track{index:05}.mp3")))
+            .collect();
+        let started = Instant::now();
+        let mut index = LibraryIndex::default();
+        index.sync(
+            LibrarySection::Music,
+            1,
+            [&files, &[], &[], &[]],
+            &HashMap::new(),
+        );
+        let built = started.elapsed();
+        let started = Instant::now();
+        for frame in 0..100 {
+            // A frame either reuses the cache or re-runs the visible query.
+            index.sync(
+                LibrarySection::Music,
+                1,
+                [&files, &[], &[], &[]],
+                &HashMap::new(),
+            );
+            index.set_view(if frame % 2 == 0 { "" } else { "track1" }, true);
+        }
+        let frames = started.elapsed();
+        println!("50k rows: build {built:?}, 100 cached frames {frames:?}");
+        assert!(index.view().len() < files.len());
+        assert!(built < std::time::Duration::from_secs(10));
+    }
+
+    fn set_mtime(path: &Path, time: SystemTime) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+}

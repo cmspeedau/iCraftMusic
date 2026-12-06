@@ -70,20 +70,27 @@ This roadmap is a starting point for planning. Priorities and sequencing may cha
 ## Phase 2: Playback and polish
 
 - [ ] Add playback appropriate to supported media types and platforms.
-  - Initial music-only playback slice added with Rodio/Symphonia: users can choose local audio files and play, pause, stop, seek, and skip among files added in the current session.
-  - This does not yet satisfy the milestone: no persistent library, saved queue, video playback, cross-platform runtime validation, or published compatibility matrix is available. Current decoder features are MP3, FLAC, WAV/PCM, Ogg/Vorbis, and MP4/AAC (including common M4A files); actual files and output-device behavior still need platform testing.
+  - Audio playback uses Rodio/Symphonia with play, pause, stop, seek, and skip across the persisted library and the saved Up Next queue.
+  - Video playback uses an embedded GStreamer surface on Linux (GPU/iGPU preferred, CPU fallback) with play/pause, stop, and a seek bar.
+  - This does not yet satisfy the milestone: the playback stack has not been validated at runtime on macOS or Windows, video reports no codec/output-device capability or fallback status, and no tested format or hardware-acceleration matrix is published. Audio decoder features are MP3, FLAC, WAV/PCM, Ogg/Vorbis, and MP4/AAC (including common M4A files); actual files and output-device behavior still need platform testing.
 - [ ] Provide queue, playback controls, and useful library views.
-  - Session-only playback controls and a basic music list are implemented; video views, richer library views, and persistence are still outstanding.
-- [ ] Add an **Up Next** queue so users can manage upcoming playback independently of saved playlists.
+  - Transport controls, the seek bar, and the Up Next queue are in the bottom player bar and persist with the library; each section lists its files with sort and search.
+  - Still outstanding: album/artist grouping and other music views, TV season/episode and podcast show/episode hierarchies, and artwork in any view.
+- [x] Add an **Up Next** queue so users can manage upcoming playback independently of saved playlists.
   - A queue drawer supports enqueueing selected music, play-now, reorder, remove, clear, previous/next history, and advancing when a track ends. The pending queue is persisted to `library.json` and restored on startup. It is independent of playlists.
 - [x] Track favorites/ratings and play history, with clear controls for viewing and clearing history.
   - Favorite tracks can be toggled (star) from the library and quick views and are persisted. Every successful audio or video playback records the track in play history (most-recent first, deduplicated, capped at 200). The History shortcut lists plays and offers "Clear history" and per-item "Remove". Ratings are not implemented; there is no rating data model.
 - [x] Add useful shortcuts such as Recently Added and Continue Listening/Watching, where playback progress is supported.
-  - Sidebar shortcuts for Favorites, Play history, and Recently added (music sorted by file modification time). Continue Listening is implemented for audio: the saved position for a track is restored on the next play (near the start or the end it plays from the beginning) and cleared when the track finishes, with a "Resumed at M:SS" status. Continue Watching is not implemented because video does not yet report playback position.
+  - Sidebar shortcuts for Favorites, Play history, and Recently added (the 100 most recent music files by modification time). Continue Listening is implemented for audio: the saved position for a track is restored on the next play (near the start or the end it plays from the beginning) and cleared when the track finishes, with a "Resumed at M:SS" status. Continue Watching is not implemented: video reports a position and duration, but the app does not yet save or restore them.
 - [ ] Add an optional **Cover Flow** album-browsing view, with artwork navigation, keyboard support, and a useful fallback for albums without artwork.
 - [ ] Improve accessibility, keyboard navigation, localization readiness, and empty/error states.
   - Localization readiness: user-facing strings now route through `src/l10n.rs` (section names, empty states, nav headers, primary buttons) with English as the fallback and an unknown-key passthrough so missing strings are visible, not blank. Accessibility: transport controls have hover tooltips, and Escape closes the Up Next window. Error and success messaging is separated (neutral status vs. red error) and rendered above the scroll area so it is never pushed off-screen. Remaining: OS locale detection, a language picker, a full keyboard-shortcut map, and a screen-reader pass.
 - [ ] Validate performance with large libraries and improve indexing/search as needed.
+  - Library lists are virtualized: a frame builds only the rows inside the viewport instead of every file in a section, and audio duration is read lazily and cached per file for the session.
+  - Search and sort run against cached per-file keys (file name plus title, artist, and album overrides) that are rebuilt only when the library contents, the overrides, or the selected section change; typing no longer re-lowercases every path on every frame.
+  - Shortcut and playlist views resolve paths through a library-wide path set and a path → section position map instead of scanning each list per row, and Recently Added is capped at the 100 most recent music files with its modification-time scan repeated only when the library changes.
+  - Verified by unit tests (cache reuse, search, case-insensitive sort, stale-entry filtering, caps) and a headless egui render test asserting that a 2,000-file list builds only the visible rows. The release-mode scaling check (`cargo test --release -- --ignored`) indexes 50,000 rows in ~54 ms and costs ~1.6 ms per frame when the search query changes every frame, measured on one Linux dev machine.
+  - Remaining: profiling against real user libraries with artwork and long playlists on macOS and Windows, and search that covers embedded metadata beyond the current name/override fields.
 - [ ] Document supported formats, known limitations, and troubleshooting.
 
 **Milestone:** A polished day-to-day media browsing and playback experience.

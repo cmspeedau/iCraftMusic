@@ -48,6 +48,17 @@ impl LibrarySection {
         }
     }
 
+    /// Position of this section in [`Self::ALL`], used to index parallel arrays
+    /// of section contents.
+    pub const fn ordinal(self) -> usize {
+        match self {
+            Self::Music => 0,
+            Self::Movies => 1,
+            Self::TvShows => 2,
+            Self::Podcasts => 3,
+        }
+    }
+
     #[allow(dead_code)] // empty messages are resolved through l10n in the UI
     pub const fn empty_message(self) -> &'static str {
         match self {
@@ -62,22 +73,6 @@ impl LibrarySection {
 pub fn format_time(duration: Duration) -> String {
     let seconds = duration.as_secs();
     format!("{}:{:02}", seconds / 60, seconds % 60)
-}
-
-pub fn filter_tracks(tracks: &[PathBuf], query: &str) -> Vec<(usize, PathBuf)> {
-    let query = query.trim().to_lowercase();
-    tracks
-        .iter()
-        .enumerate()
-        .filter(|(_, path)| {
-            query.is_empty()
-                || path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.to_lowercase().contains(&query))
-        })
-        .map(|(index, path)| (index, path.clone()))
-        .collect()
 }
 
 #[cfg(test)]
@@ -97,6 +92,13 @@ mod tests {
     }
 
     #[test]
+    fn ordinals_follow_the_declared_section_order() {
+        for (index, section) in LibrarySection::ALL.iter().enumerate() {
+            assert_eq!(section.ordinal(), index);
+        }
+    }
+
+    #[test]
     fn every_section_has_a_specific_empty_state() {
         for section in LibrarySection::ALL {
             assert!(section.empty_message().contains("library is empty"));
@@ -107,41 +109,6 @@ mod tests {
     fn formats_player_time_as_minutes_and_seconds() {
         assert_eq!(format_time(Duration::from_secs(0)), "0:00");
         assert_eq!(format_time(Duration::from_secs(125)), "2:05");
-    }
-
-    #[test]
-    fn filter_tracks_returns_all_when_query_is_empty() {
-        let tracks = vec![
-            PathBuf::from("/music/a.mp3"),
-            PathBuf::from("/music/b.flac"),
-        ];
-        let result = filter_tracks(&tracks, "");
-        assert_eq!(result.len(), 2);
-    }
-
-    #[test]
-    fn filter_tracks_matches_case_insensitively() {
-        let tracks = vec![
-            PathBuf::from("/music/Song One.mp3"),
-            PathBuf::from("/music/Another Track.flac"),
-        ];
-        let result = filter_tracks(&tracks, "song");
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].1, PathBuf::from("/music/Song One.mp3"));
-    }
-
-    #[test]
-    fn filter_tracks_returns_empty_when_no_match() {
-        let tracks = vec![PathBuf::from("/music/song.mp3")];
-        let result = filter_tracks(&tracks, "zzz");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn filter_tracks_trims_query() {
-        let tracks = vec![PathBuf::from("/music/song.mp3")];
-        let result = filter_tracks(&tracks, "  song  ");
-        assert_eq!(result.len(), 1);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 mod app;
 mod domain;
 mod l10n;
+mod library_index;
 mod media;
 mod storage;
 mod video;
