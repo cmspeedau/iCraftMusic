@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::domain::LibrarySection;
+use crate::media::metadata::TrackMetadata;
 use crate::storage::MetadataOverride;
 
 /// Entries offered by the "Recently added" shortcut, newest first.
 pub const RECENTLY_ADDED_LIMIT: usize = 100;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct IndexRow {
     pub path: PathBuf,
     pub title: String,
@@ -42,6 +43,7 @@ pub struct LibraryIndex {
     /// Row `i` describes file `i` of the synced section, so a row number can be
     /// used to address that section's own list directly.
     rows: Vec<IndexRow>,
+    positions: HashMap<PathBuf, usize>,
     view: Vec<usize>,
     key: Option<CacheKey>,
     view_key: Option<ViewKey>,
@@ -60,6 +62,7 @@ impl LibraryIndex {
         generation: u64,
         files: [&[PathBuf]; 4],
         overrides: &HashMap<PathBuf, MetadataOverride>,
+        metadata: &HashMap<PathBuf, Option<TrackMetadata>>,
     ) -> bool {
         let counts = files.map(|list| list.len());
         let key = CacheKey {
@@ -73,7 +76,13 @@ impl LibraryIndex {
 
         self.rows = files[section.ordinal()]
             .iter()
-            .map(|path| build_row(path.as_path(), overrides.get(path)))
+            .map(|path| build_row(path.as_path(), overrides.get(path), metadata.get(path)))
+            .collect();
+        self.positions = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.path.clone(), index))
             .collect();
         self.membership = files.iter().flat_map(|list| list.iter()).cloned().collect();
         self.audio_positions.clear();
@@ -121,6 +130,32 @@ impl LibraryIndex {
         self.rows.get(index)
     }
 
+    /// Fold newly read file tags into the rows without rebuilding the list, so a
+    /// background metadata pass shows up incrementally. Returns true when the rows
+    /// changed and the visible order needs recomputing.
+    pub fn apply_metadata(
+        &mut self,
+        updated: &[PathBuf],
+        overrides: &HashMap<PathBuf, MetadataOverride>,
+        metadata: &HashMap<PathBuf, Option<TrackMetadata>>,
+    ) -> bool {
+        let mut changed = false;
+        for path in updated {
+            let Some(&index) = self.positions.get(path) else {
+                continue;
+            };
+            let row = build_row(path.as_path(), overrides.get(path), metadata.get(path));
+            if row != self.rows[index] {
+                self.rows[index] = row;
+                changed = true;
+            }
+        }
+        if changed {
+            self.view_key = None;
+        }
+        changed
+    }
+
     /// Whether the path is still part of the library.
     pub fn contains(&self, path: &Path) -> bool {
         self.membership.contains(path)
@@ -154,34 +189,58 @@ impl LibraryIndex {
     }
 }
 
-fn build_row(path: &Path, value: Option<&MetadataOverride>) -> IndexRow {
+fn build_row(
+    path: &Path,
+    saved: Option<&MetadataOverride>,
+    read: Option<&Option<TrackMetadata>>,
+) -> IndexRow {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("Unknown file");
-    let title = value
-        .and_then(|override_| override_.title.clone())
+    let tags = read
+        .and_then(|metadata| metadata.as_ref())
+        .map(|metadata| &metadata.tags);
+    // An override always wins, then the tags inside the file, then the file name.
+    let title = saved
+        .and_then(|saved| saved.title.clone())
+        .or_else(|| tags.and_then(|tags| tags.title.clone()))
         .unwrap_or_else(|| file_name.to_string());
-    let artist = value.and_then(|override_| override_.artist.clone());
+    let artist = saved
+        .and_then(|saved| saved.artist.clone())
+        .or_else(|| tags.and_then(|tags| tags.artist.clone()));
+    let album = saved
+        .and_then(|saved| saved.album.clone())
+        .or_else(|| tags.and_then(|tags| tags.album.clone()));
+    let genre = saved
+        .and_then(|saved| saved.genre.clone())
+        .or_else(|| tags.and_then(|tags| tags.genre.clone()));
+    let year = saved
+        .and_then(|saved| saved.year)
+        .or_else(|| tags.and_then(|tags| tags.year));
+
     let mut search_key = file_name.to_lowercase();
-    for extra in [
-        title.as_str(),
-        artist.as_deref().unwrap_or_default(),
-        value
-            .and_then(|override_| override_.album.as_deref())
-            .unwrap_or_default(),
-    ] {
-        if !extra.is_empty() {
-            search_key.push(' ');
-            search_key.push_str(&extra.to_lowercase());
-        }
+    search(&mut search_key, Some(title.as_str()));
+    search(&mut search_key, artist.as_deref());
+    search(&mut search_key, album.as_deref());
+    search(&mut search_key, genre.as_deref());
+    if let Some(year) = year {
+        search(&mut search_key, Some(year.to_string().as_str()));
     }
+
     IndexRow {
         path: path.to_path_buf(),
         sort_key: title.to_lowercase(),
         title,
         artist,
         search_key,
+    }
+}
+
+fn search(haystack: &mut String, value: Option<&str>) {
+    if let Some(value) = value.filter(|value| !value.is_empty()) {
+        haystack.push(' ');
+        haystack.push_str(&value.to_lowercase());
     }
 }
 
@@ -212,9 +271,36 @@ mod tests {
     }
 
     fn indexed(files: &[PathBuf], overrides: HashMap<PathBuf, MetadataOverride>) -> LibraryIndex {
+        indexed_with(files, overrides, HashMap::new())
+    }
+
+    fn indexed_with(
+        files: &[PathBuf],
+        overrides: HashMap<PathBuf, MetadataOverride>,
+        metadata: HashMap<PathBuf, Option<TrackMetadata>>,
+    ) -> LibraryIndex {
         let mut index = LibraryIndex::default();
-        index.sync(LibrarySection::Music, 1, [files, &[], &[], &[]], &overrides);
+        index.sync(
+            LibrarySection::Music,
+            1,
+            [files, &[], &[], &[]],
+            &overrides,
+            &metadata,
+        );
         index
+    }
+
+    fn tagged(title: Option<&str>, artist: Option<&str>, album: Option<&str>) -> TrackMetadata {
+        TrackMetadata {
+            tags: crate::media::metadata::FileTags {
+                title: title.map(str::to_string),
+                artist: artist.map(str::to_string),
+                album: album.map(str::to_string),
+                genre: None,
+                year: None,
+            },
+            ..TrackMetadata::default()
+        }
     }
 
     #[test]
@@ -282,6 +368,74 @@ mod tests {
     }
 
     #[test]
+    fn file_tags_replace_the_file_name_for_display_and_search() {
+        let files = [path("/music/track01.mp3"), path("/music/other.mp3")];
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            files[0].clone(),
+            Some(tagged(Some("Zebra Title"), Some("Tag Artist"), None)),
+        );
+        metadata.insert(
+            files[1].clone(),
+            Some(tagged(None, None, Some("Tag Album"))),
+        );
+
+        let mut index = indexed_with(&files, HashMap::new(), metadata);
+        assert_eq!(index.row(0).unwrap().title, "Zebra Title");
+        assert_eq!(index.row(0).unwrap().artist.as_deref(), Some("Tag Artist"));
+        index.set_view("tag album", true);
+        assert_eq!(index.view(), &[1]);
+        index.set_view("", true);
+        // Titles from tags sort where the title belongs, not the file name.
+        assert_eq!(index.view(), &[1, 0]);
+    }
+
+    #[test]
+    fn overrides_still_win_over_file_tags() {
+        let files = [path("/music/track01.mp3")];
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            files[0].clone(),
+            override_for("/music/track01.mp3", Some("Chosen Name"), None),
+        );
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            files[0].clone(),
+            Some(tagged(Some("Tagged Name"), None, None)),
+        );
+
+        let index = indexed_with(&files, overrides, metadata);
+        assert_eq!(index.row(0).unwrap().title, "Chosen Name");
+    }
+
+    #[test]
+    fn metadata_found_later_updates_rows_without_a_rebuild() {
+        let files = [path("/music/a.mp3"), path("/music/b.mp3")];
+        let mut index = LibraryIndex::default();
+        index.sync(
+            LibrarySection::Music,
+            1,
+            [&files, &[], &[], &[]],
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        index.set_view("quiet", true);
+        assert!(index.view().is_empty());
+
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            files[1].clone(),
+            Some(tagged(Some("Quiet Song"), None, None)),
+        );
+        assert!(index.apply_metadata(&files, &HashMap::new(), &metadata));
+        index.set_view("quiet", true);
+        assert_eq!(index.view(), &[1]);
+        assert_eq!(index.row(1).unwrap().title, "Quiet Song");
+        // Files outside the synced section are ignored.
+        assert!(!index.apply_metadata(&[path("/movies/z.mkv")], &HashMap::new(), &HashMap::new()));
+    }
+
+    #[test]
     fn equal_sort_keys_keep_library_order() {
         let files = [path("/music/song.mp3"), path("/other/song.mp3")];
         let mut index = indexed(&files, HashMap::new());
@@ -297,12 +451,14 @@ mod tests {
             LibrarySection::Music,
             1,
             [&files, &[], &[], &[]],
+            &HashMap::new(),
             &HashMap::new()
         ));
         assert!(!index.sync(
             LibrarySection::Music,
             1,
             [&files, &[], &[], &[]],
+            &HashMap::new(),
             &HashMap::new()
         ));
         assert!(index.set_view("a", true));
@@ -319,6 +475,7 @@ mod tests {
             1,
             [&files, &[], &[], &[]],
             &overrides,
+            &HashMap::new(),
         );
         index.set_view("", true);
 
@@ -330,7 +487,8 @@ mod tests {
             LibrarySection::Music,
             2,
             [&files, &[], &[], &[]],
-            &overrides
+            &overrides,
+            &HashMap::new()
         ));
         assert_eq!(index.row(0).unwrap().title, "Zebra");
         index.set_view("zebra", true);
@@ -347,11 +505,13 @@ mod tests {
             1,
             [&music, &movies, &[], &[]],
             &HashMap::new(),
+            &HashMap::new(),
         );
         index.sync(
             LibrarySection::Movies,
             1,
             [&music, &movies, &[], &[]],
+            &HashMap::new(),
             &HashMap::new(),
         );
         assert_eq!(index.rows.len(), 2);
@@ -370,6 +530,7 @@ mod tests {
             1,
             [&music, &movies, &tv, &podcasts],
             &HashMap::new(),
+            &HashMap::new(),
         );
         assert!(index.contains(&path("/tv/s01e01.mkv")));
         assert!(!index.contains(&path("/music/gone.mp3")));
@@ -384,6 +545,7 @@ mod tests {
             LibrarySection::Music,
             1,
             [&music, &[], &[], &podcasts],
+            &HashMap::new(),
             &HashMap::new(),
         );
         assert_eq!(
@@ -448,6 +610,7 @@ mod tests {
             1,
             [&files, &[], &[], &[]],
             &HashMap::new(),
+            &HashMap::new(),
         );
         let built = started.elapsed();
         let started = Instant::now();
@@ -457,6 +620,7 @@ mod tests {
                 LibrarySection::Music,
                 1,
                 [&files, &[], &[], &[]],
+                &HashMap::new(),
                 &HashMap::new(),
             );
             index.set_view(if frame % 2 == 0 { "" } else { "track1" }, true);

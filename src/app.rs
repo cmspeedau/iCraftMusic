@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -16,6 +16,10 @@ use crate::storage::{MetadataOverride, PositionEntry};
 use playback::{Playback, UpNext};
 
 use storage::LibraryData;
+
+/// How often finished metadata reads are folded into the lists. Each fold re-sorts the
+/// visible rows, so draining every frame would cost more than the reads themselves.
+const METADATA_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum QuickView {
@@ -56,6 +60,14 @@ pub struct LibraryApp {
     pub scan_roots: Vec<PathBuf>,
     pub scan_progress: Arc<Mutex<media::ScanProgress>>,
     pub scanning: bool,
+    /// Shared state of the background metadata (tag) pass.
+    pub metadata_index: Arc<Mutex<media::metadata::MetadataIndex>>,
+    pub metadata_indexing: bool,
+    /// Kept so a worker that dies without clearing its state does not leave the
+    /// library claiming to index forever.
+    pub metadata_worker: Option<thread::JoinHandle<()>>,
+    pub metadata_index_stalled: bool,
+    pub last_metadata_drain: Option<Instant>,
     pub queue: UpNext,
     pub show_queue: bool,
     pub playback: Playback,
@@ -146,6 +158,8 @@ impl LibraryApp {
     fn mark_contents_changed(&mut self) {
         self.dirty = true;
         self.library_generation += 1;
+        // New files may hold tags the stalled pass never reached, so try again.
+        self.metadata_index_stalled = false;
     }
 
     fn sync_index(&mut self) {
@@ -161,7 +175,113 @@ impl LibraryApp {
                 &self.podcast_files,
             ],
             &self.overrides,
+            &self.metadata_cache,
         );
+    }
+
+    /// Read tags for files the library has not indexed yet, on a worker thread. Titles,
+    /// artists, and albums come from the files, so search cannot cover them until this
+    /// pass has reached each file.
+    fn start_metadata_index(&mut self) {
+        if self.metadata_indexing || self.metadata_index_stalled {
+            return;
+        }
+        let total = self.music_files.len()
+            + self.movie_files.len()
+            + self.tv_files.len()
+            + self.podcast_files.len();
+        if self.metadata_cache.len() >= total {
+            return;
+        }
+        let mut pending: Vec<PathBuf> = self
+            .music_files
+            .iter()
+            .chain(&self.movie_files)
+            .chain(&self.tv_files)
+            .chain(&self.podcast_files)
+            .filter(|path| !self.metadata_cache.contains_key(path.as_path()))
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        pending.sort();
+        let count = pending.len();
+        {
+            let mut shared = self.metadata_index.lock().unwrap();
+            shared.running = true;
+            shared.total = count;
+            shared.indexed = 0;
+            shared.results.clear();
+        }
+        self.metadata_indexing = true;
+        self.last_metadata_drain = Some(Instant::now());
+        let index = self.metadata_index.clone();
+        self.metadata_worker = thread::Builder::new()
+            .name("metadata-index".to_string())
+            .spawn(move || {
+                media::metadata::index_metadata(pending, index);
+            })
+            .ok();
+        if self.metadata_worker.is_none() {
+            // Without a worker the shared state would keep claiming to be busy.
+            self.metadata_index.lock().unwrap().running = false;
+            self.metadata_indexing = false;
+            self.metadata_index_stalled = true;
+            self.error = Some("Could not start the metadata indexing thread.".to_string());
+        }
+    }
+
+    /// Move finished metadata reads into the cache and fold them into the rows. Draining
+    /// is throttled because each fold re-sorts the visible list.
+    fn poll_metadata_index(&mut self) {
+        if !self.metadata_indexing {
+            return;
+        }
+        let worker_stopped = self
+            .metadata_worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished());
+        let (results, finished, indexed) = {
+            let mut shared = self.metadata_index.lock().unwrap();
+            let finished = worker_stopped || !shared.running;
+            let due = self
+                .last_metadata_drain
+                .is_none_or(|at| at.elapsed() >= METADATA_DRAIN_INTERVAL);
+            if !finished && !due {
+                return;
+            }
+            (
+                std::mem::take(&mut shared.results),
+                finished,
+                shared.indexed,
+            )
+        };
+        self.last_metadata_drain = Some(Instant::now());
+
+        let mut updated: Vec<PathBuf> = Vec::with_capacity(results.len());
+        for (path, metadata) in results {
+            updated.push(path.clone());
+            self.metadata_cache.insert(path, metadata);
+        }
+        if !updated.is_empty() {
+            self.index
+                .apply_metadata(&updated, &self.overrides, &self.metadata_cache);
+        }
+        if finished {
+            self.metadata_indexing = false;
+            self.metadata_worker = None;
+            if worker_stopped {
+                // The worker ended without reading every file, so starting another pass
+                // would only spin. Report it instead of leaving search quietly short.
+                self.metadata_index_stalled = true;
+                self.error = Some(format!(
+                    "Metadata indexing stopped after {indexed} file(s)."
+                ));
+            } else {
+                self.status = Some(format!("Indexed metadata for {indexed} file(s)."));
+            }
+        }
     }
 
     /// Read duration once per file and keep it for the session, so a list only
@@ -1279,6 +1399,8 @@ impl eframe::App for LibraryApp {
         }
 
         self.poll_scan_result();
+        self.poll_metadata_index();
+        self.start_metadata_index();
         self.sync_index();
         self.video.update(ui.ctx());
 
@@ -1306,6 +1428,17 @@ impl eframe::App for LibraryApp {
                             self.status =
                                 Some("No folders to refresh. Add a folder first.".to_string());
                         }
+                    }
+                    if self.metadata_indexing {
+                        let (indexed, total) = {
+                            let index = self.metadata_index.lock().unwrap();
+                            (index.indexed, index.total)
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("Reading tags... {indexed} of {total}"))
+                                .small()
+                                .weak(),
+                        );
                     }
                 });
             });
@@ -1484,5 +1617,104 @@ mod tests {
         app.search = "aardvark".to_string();
         draw_list(&mut app, LibrarySection::Music);
         assert_eq!(app.index.view(), &[1]);
+    }
+
+    #[test]
+    fn tags_from_files_reach_the_list_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("song.wav");
+        media::metadata::write_wav(&file, &[("INAM", "From The File")]);
+
+        let mut app = LibraryApp {
+            music_files: vec![file.clone()],
+            ..Default::default()
+        };
+        app.metadata_cache
+            .insert(file.clone(), media::metadata::read_metadata(&file).ok());
+        app.sync_index();
+        assert_eq!(
+            app.index.row(0).map(|row| row.title.as_str()),
+            Some("From The File")
+        );
+
+        app.search = "from the".to_string();
+        draw_list(&mut app, LibrarySection::Music);
+        assert_eq!(app.index.view(), &[0]);
+    }
+
+    #[test]
+    fn drained_metadata_updates_the_rows_and_stops_the_pass() {
+        let path = PathBuf::from("/music/a.mp3");
+        let mut app = LibraryApp {
+            music_files: vec![path.clone()],
+            ..Default::default()
+        };
+        app.sync_index();
+        {
+            let mut index = app.metadata_index.lock().unwrap();
+            index.total = 1;
+            index.indexed = 1;
+            index.results.push_back((
+                path.clone(),
+                Some(media::metadata::TrackMetadata {
+                    tags: media::metadata::FileTags {
+                        title: Some("Drained Title".to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            ));
+        }
+        app.metadata_indexing = true;
+        app.poll_metadata_index();
+
+        assert!(!app.metadata_indexing);
+        assert_eq!(
+            app.metadata_cache[&path]
+                .as_ref()
+                .unwrap()
+                .tags
+                .title
+                .as_deref(),
+            Some("Drained Title")
+        );
+        assert_eq!(
+            app.index.row(0).map(|row| row.title.as_str()),
+            Some("Drained Title")
+        );
+    }
+
+    #[test]
+    fn background_indexing_picks_up_file_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for index in 0..3 {
+            let title = format!("Track {index}");
+            let file = dir.path().join(format!("song{index}.wav"));
+            media::metadata::write_wav(&file, &[("INAM", &title)]);
+            files.push(file);
+        }
+        let mut app = LibraryApp {
+            music_files: files,
+            ..Default::default()
+        };
+        app.sync_index();
+        assert_eq!(
+            app.index.row(0).map(|row| row.title.as_str()),
+            Some("song0.wav")
+        );
+
+        app.start_metadata_index();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.metadata_indexing && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            app.poll_metadata_index();
+        }
+
+        assert!(!app.metadata_indexing, "the indexing pass did not finish");
+        assert_eq!(
+            app.index.row(0).map(|row| row.title.as_str()),
+            Some("Track 0")
+        );
     }
 }

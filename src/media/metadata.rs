@@ -1,29 +1,56 @@
 #![allow(dead_code)]
 
-use std::{fs::File, path::Path, time::Duration};
-
-use symphonia::core::{
-    formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
+use std::{
+    collections::VecDeque,
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
-#[derive(Debug, Clone, PartialEq)]
+use symphonia::core::{
+    formats::FormatOptions,
+    io::MediaSourceStream,
+    meta::{MetadataOptions, MetadataRevision, StandardTagKey, Value},
+    probe::Hint,
+};
+
+/// Tag values stored inside the file. Library overrides shadow them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileTags {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub year: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TrackMetadata {
     pub duration: Option<Duration>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
     pub codec: Option<String>,
+    pub tags: FileTags,
 }
 
 impl TrackMetadata {
     pub fn empty() -> Self {
-        Self {
-            duration: None,
-            sample_rate: None,
-            channels: None,
-            codec: None,
-        }
+        Self::default()
     }
 }
+
+/// Progress and results of a metadata pass over the library, shared with the UI thread.
+#[derive(Debug, Default)]
+pub struct MetadataIndex {
+    pub running: bool,
+    pub total: usize,
+    pub indexed: usize,
+    /// Files whose metadata was read since the last collection, including failures.
+    pub results: VecDeque<(PathBuf, Option<TrackMetadata>)>,
+}
+
+pub type SharedMetadataIndex = Arc<Mutex<MetadataIndex>>;
 
 pub fn read_metadata(path: &Path) -> Result<TrackMetadata, String> {
     let file = File::open(path).map_err(|error| format!("Could not open file: {error}"))?;
@@ -41,34 +68,160 @@ pub fn read_metadata(path: &Path) -> Result<TrackMetadata, String> {
         .format(&hint, mss, &format_opts, &metadata_opts)
         .map_err(|error| format!("Could not probe format: {error}"))?;
 
-    let format = probed.format;
+    let mut metadata = TrackMetadata::empty();
+
+    // Tags kept ahead of the container, such as an ID3v2 block in front of an MP3,
+    // are only reachable through the probe result.
+    if let Some(mut log) = probed.metadata.into_inner() {
+        let view = log.metadata();
+        if let Some(revision) = view.current() {
+            apply_tags(&mut metadata, revision);
+        }
+    }
+
+    let mut format = probed.format;
     let track = format
         .default_track()
         .ok_or_else(|| "No audio track found".to_string())?;
 
-    let codec = Some(format!("{:?}", track.codec_params.codec));
-    let sample_rate = track.codec_params.sample_rate;
-    let channels = track.codec_params.channels.map(|c| c.count() as u16);
+    metadata.codec = Some(format!("{:?}", track.codec_params.codec));
+    metadata.sample_rate = track.codec_params.sample_rate;
+    metadata.channels = track
+        .codec_params
+        .channels
+        .map(|channels| channels.count() as u16);
 
-    // Try to get duration from codec params or format
-    let duration = track.codec_params.n_frames.and_then(|frames| {
+    metadata.duration = track.codec_params.n_frames.and_then(|frames| {
         track
             .codec_params
             .sample_rate
             .map(|rate| Duration::from_secs_f64(frames as f64 / rate as f64))
     });
 
-    Ok(TrackMetadata {
-        duration,
-        sample_rate,
-        channels,
-        codec,
-    })
+    let view = format.metadata();
+    if let Some(revision) = view.current() {
+        apply_tags(&mut metadata, revision);
+    }
+
+    Ok(metadata)
+}
+
+/// Copy recognized tags into the metadata, leaving values already found alone so a tag
+/// nearer the front of the file wins over a duplicate further in.
+fn apply_tags(metadata: &mut TrackMetadata, revision: &MetadataRevision) {
+    for tag in revision.tags() {
+        let Some(key) = tag.std_key else {
+            continue;
+        };
+        match key {
+            StandardTagKey::TrackTitle => set_once(&mut metadata.tags.title, tag_text(&tag.value)),
+            StandardTagKey::Artist | StandardTagKey::AlbumArtist => {
+                set_once(&mut metadata.tags.artist, tag_text(&tag.value))
+            }
+            StandardTagKey::Album => set_once(&mut metadata.tags.album, tag_text(&tag.value)),
+            StandardTagKey::Genre => set_once(&mut metadata.tags.genre, tag_text(&tag.value)),
+            StandardTagKey::Date | StandardTagKey::OriginalDate | StandardTagKey::ReleaseDate => {
+                metadata.tags.year = metadata
+                    .tags
+                    .year
+                    .or_else(|| tag_text(&tag.value).and_then(parse_year));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn set_once(field: &mut Option<String>, text: Option<&str>) {
+    let Some(text) = text.map(str::trim) else {
+        return;
+    };
+    if field.is_none() && !text.is_empty() {
+        *field = Some(text.to_string());
+    }
+}
+
+/// Only string tags are interpreted here; numeric and binary values are left alone.
+fn tag_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// A tag date can be a bare year or a full date; only a four-digit group is trusted.
+fn parse_year(text: &str) -> Option<u32> {
+    text.split(|character: char| !character.is_ascii_digit())
+        .find(|part| part.len() == 4)
+        .and_then(|part| part.parse().ok())
+}
+
+/// Read metadata for every path, publishing results as they arrive. Call this from a
+/// worker thread: a library can hold tens of thousands of files.
+pub fn index_metadata(paths: Vec<PathBuf>, index: SharedMetadataIndex) {
+    for path in paths {
+        let read = read_metadata(&path);
+        let mut index = index.lock().unwrap();
+        index.results.push_back((path, read.ok()));
+        index.indexed += 1;
+    }
+    index.lock().unwrap().running = false;
+}
+
+/// A one second mono 16 bit PCM WAV, optionally carrying a RIFF LIST/INFO block.
+#[cfg(test)]
+pub(crate) fn write_wav(path: &Path, tags: &[(&str, &str)]) {
+    use std::io::Write;
+
+    let sample_rate: u32 = 8_000;
+    let samples: u32 = sample_rate;
+    let data_size = samples * 2;
+
+    let mut info = Vec::new();
+    for (id, value) in tags {
+        info.extend_from_slice(id.as_bytes());
+        info.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        info.extend_from_slice(value.as_bytes());
+        if value.len() % 2 == 1 {
+            info.push(0);
+        }
+    }
+    let list_size = 4 + info.len() as u32;
+
+    let mut file = File::create(path).unwrap();
+    let riff_size = 4 + 8 + 16 + if tags.is_empty() { 0 } else { 8 + list_size } + 8 + data_size;
+    file.write_all(b"RIFF").unwrap();
+    file.write_all(&riff_size.to_le_bytes()).unwrap();
+    file.write_all(b"WAVE").unwrap();
+    file.write_all(b"fmt ").unwrap();
+    file.write_all(&16u32.to_le_bytes()).unwrap();
+    file.write_all(&1u16.to_le_bytes()).unwrap();
+    file.write_all(&1u16.to_le_bytes()).unwrap();
+    file.write_all(&sample_rate.to_le_bytes()).unwrap();
+    file.write_all(&(sample_rate * 2).to_le_bytes()).unwrap();
+    file.write_all(&2u16.to_le_bytes()).unwrap();
+    file.write_all(&16u16.to_le_bytes()).unwrap();
+    if !tags.is_empty() {
+        file.write_all(b"LIST").unwrap();
+        file.write_all(&list_size.to_le_bytes()).unwrap();
+        file.write_all(b"INFO").unwrap();
+        file.write_all(&info).unwrap();
+    }
+    file.write_all(b"data").unwrap();
+    file.write_all(&data_size.to_le_bytes()).unwrap();
+    file.write_all(&vec![0u8; data_size as usize]).unwrap();
+    file.flush().unwrap();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TrackMetadata;
+    use super::{
+        FileTags, MetadataIndex, TrackMetadata, index_metadata, parse_year, read_metadata,
+        write_wav,
+    };
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
 
     #[test]
     fn empty_metadata_has_no_values() {
@@ -77,79 +230,120 @@ mod tests {
         assert!(meta.sample_rate.is_none());
         assert!(meta.channels.is_none());
         assert!(meta.codec.is_none());
+        assert_eq!(meta.tags, FileTags::default());
     }
 
     #[test]
     fn read_metadata_fails_for_missing_file() {
-        let result = super::read_metadata(std::path::Path::new("/nonexistent/file.mp3"));
+        let result = read_metadata(std::path::Path::new("/nonexistent/file.mp3"));
         assert!(result.is_err());
     }
 
     #[test]
     fn read_metadata_fails_for_unsupported_file() {
-        // Create a temp text file
-        let dir = std::env::temp_dir();
-        let path = dir.join("test_not_audio.txt");
-        std::fs::write(&path, "this is not audio").unwrap();
-        let result = super::read_metadata(&path);
-        let _ = std::fs::remove_file(&path);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn read_metadata_reads_wav_duration() {
-        use std::io::Write;
-        let dir = std::env::temp_dir();
-        let path = dir.join("test_tone.wav");
-        let sample_rate: u32 = 8000;
-        let num_samples: u32 = sample_rate; // 1 second
-        let bits_per_sample: u16 = 16;
-        let num_channels: u16 = 1;
-        let byte_rate = sample_rate * num_channels as u32 * bits_per_sample as u32 / 8;
-        let block_align = num_channels * bits_per_sample / 8;
-        let data_size = num_samples * num_channels as u32 * bits_per_sample as u32 / 8;
-
-        let mut file = std::fs::File::create(&path).unwrap();
-        // RIFF header
-        file.write_all(b"RIFF").unwrap();
-        file.write_all(&(36 + data_size).to_le_bytes()).unwrap();
-        file.write_all(b"WAVE").unwrap();
-        file.write_all(b"fmt ").unwrap();
-        file.write_all(&16u32.to_le_bytes()).unwrap();
-        file.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
-        file.write_all(&num_channels.to_le_bytes()).unwrap();
-        file.write_all(&sample_rate.to_le_bytes()).unwrap();
-        file.write_all(&byte_rate.to_le_bytes()).unwrap();
-        file.write_all(&block_align.to_le_bytes()).unwrap();
-        file.write_all(&bits_per_sample.to_le_bytes()).unwrap();
-        file.write_all(b"data").unwrap();
-        file.write_all(&data_size.to_le_bytes()).unwrap();
-        // silence samples
-        file.write_all(&vec![0u8; data_size as usize]).unwrap();
-        file.flush().unwrap();
-
-        let result = super::read_metadata(&path);
-        let _ = std::fs::remove_file(&path);
-        assert!(result.is_ok(), "read_metadata failed: {:?}", result.err());
-        let meta = result.unwrap();
-        assert_eq!(meta.sample_rate, Some(sample_rate));
-        assert_eq!(meta.channels, Some(num_channels));
-        // duration should be approximately 1 second
-        let dur = meta.duration.unwrap();
-        assert!(
-            dur.as_secs_f64() > 0.9 && dur.as_secs_f64() < 1.1,
-            "duration was {:?}",
-            dur
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not_audio.txt");
+        fs::write(&path, "this is not audio").unwrap();
+        assert!(read_metadata(&path).is_err());
     }
 
     #[test]
     fn read_metadata_fails_for_empty_file() {
-        let dir = std::env::temp_dir();
-        let path = dir.join("test_empty.wav");
-        std::fs::write(&path, b"").unwrap();
-        let result = super::read_metadata(&path);
-        let _ = std::fs::remove_file(&path);
-        assert!(result.is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.wav");
+        fs::write(&path, b"").unwrap();
+        assert!(read_metadata(&path).is_err());
+    }
+
+    #[test]
+    fn read_metadata_reads_wav_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        write_wav(&path, &[]);
+
+        let meta = read_metadata(&path).expect("read_metadata failed");
+        assert_eq!(meta.sample_rate, Some(8_000));
+        assert_eq!(meta.channels, Some(1));
+        let duration = meta.duration.unwrap();
+        assert!(
+            duration.as_secs_f64() > 0.9 && duration.as_secs_f64() < 1.1,
+            "duration was {duration:?}"
+        );
+        assert_eq!(meta.tags, FileTags::default());
+    }
+
+    #[test]
+    fn read_metadata_reads_embedded_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tagged.wav");
+        write_wav(
+            &path,
+            &[
+                ("INAM", "Tagged Title"),
+                ("IART", "Tagged Artist"),
+                ("IPRD", "Tagged Album"),
+                ("IGNR", "Tagged Genre"),
+                ("ICRD", "1988-05-04"),
+            ],
+        );
+
+        let meta = read_metadata(&path).expect("read_metadata failed");
+        assert_eq!(
+            meta.tags,
+            FileTags {
+                title: Some("Tagged Title".to_string()),
+                artist: Some("Tagged Artist".to_string()),
+                album: Some("Tagged Album".to_string()),
+                genre: Some("Tagged Genre".to_string()),
+                year: Some(1988),
+            }
+        );
+    }
+
+    #[test]
+    fn year_comes_from_a_four_digit_group_only() {
+        assert_eq!(parse_year("1988"), Some(1988));
+        assert_eq!(parse_year("1988-05-04"), Some(1988));
+        assert_eq!(parse_year("05/04/1988"), Some(1988));
+        assert_eq!(parse_year("88"), None);
+        assert_eq!(parse_year(""), None);
+    }
+
+    #[test]
+    fn index_metadata_publishes_results_and_counts_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.wav");
+        write_wav(&good, &[("INAM", "Good Track")]);
+        let missing = dir.path().join("missing.wav");
+        let unreadable = dir.path().join("unreadable.wav");
+        fs::write(&unreadable, b"not audio").unwrap();
+
+        let index = Arc::new(Mutex::new(MetadataIndex::default()));
+        {
+            let mut shared = index.lock().unwrap();
+            shared.running = true;
+            shared.total = 3;
+        }
+        let paths = vec![good.clone(), missing.clone(), unreadable.clone()];
+        index_metadata(paths, index.clone());
+
+        let shared = index.lock().unwrap();
+        assert!(!shared.running);
+        assert_eq!(shared.indexed, 3);
+        assert_eq!(shared.results.len(), 3);
+        let titled = shared
+            .results
+            .iter()
+            .find(|(path, _)| path == &good)
+            .and_then(|(_, metadata)| metadata.as_ref())
+            .expect("the readable file should have metadata");
+        assert_eq!(titled.tags.title.as_deref(), Some("Good Track"));
+        assert!(
+            shared
+                .results
+                .iter()
+                .find(|(path, _)| path == &missing)
+                .is_some_and(|(_, metadata)| metadata.is_none())
+        );
     }
 }
