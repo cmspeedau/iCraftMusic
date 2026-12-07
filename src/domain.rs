@@ -75,6 +75,32 @@ pub fn format_time(duration: Duration) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// Below this, a position is not worth writing down.
+pub const MIN_REMEMBERED: Duration = Duration::from_secs(2);
+/// At or below this, a saved position means "start from the beginning".
+pub const MIN_RESUMED: Duration = Duration::from_secs(3);
+/// Within this of the end, the item counts as finished and is not resumed.
+pub const END_TOLERANCE: Duration = Duration::from_secs(5);
+
+/// Whether a playback position is far enough in to persist.
+pub fn should_remember(position: Duration) -> bool {
+    position > MIN_REMEMBERED
+}
+
+/// Where to resume from, or `None` to start fresh. A length of `None` means the total is
+/// not known yet, which is normal for video just after it opens.
+pub fn resume_target(saved: Duration, duration: Option<Duration>) -> Option<Duration> {
+    if saved <= MIN_RESUMED {
+        return None;
+    }
+    if let Some(total) = duration
+        && saved + END_TOLERANCE >= total
+    {
+        return None;
+    }
+    Some(saved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +135,42 @@ mod tests {
     fn formats_player_time_as_minutes_and_seconds() {
         assert_eq!(format_time(Duration::from_secs(0)), "0:00");
         assert_eq!(format_time(Duration::from_secs(125)), "2:05");
+    }
+
+    #[test]
+    fn positions_are_only_saved_once_they_are_meaningful() {
+        assert!(!should_remember(Duration::ZERO));
+        assert!(!should_remember(Duration::from_secs(2)));
+        assert!(should_remember(Duration::from_secs_f32(2.1)));
+        assert!(should_remember(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn resume_skips_near_the_start_and_near_the_end() {
+        let total = Some(Duration::from_secs(100));
+        // Too close to the beginning to be worth a seek.
+        assert_eq!(resume_target(Duration::from_secs(3), total), None);
+        assert_eq!(
+            resume_target(Duration::from_secs(4), total),
+            Some(Duration::from_secs(4))
+        );
+        // Finished bar: within the tolerance of the end.
+        assert_eq!(resume_target(Duration::from_secs(96), total), None);
+        assert_eq!(
+            resume_target(Duration::from_secs(94), total),
+            Some(Duration::from_secs(94))
+        );
+    }
+
+    #[test]
+    fn resume_works_before_the_length_is_known() {
+        // Video reports its duration only after the pipeline starts, so an unknown
+        // total must not block resuming.
+        assert_eq!(
+            resume_target(Duration::from_secs(40), None),
+            Some(Duration::from_secs(40))
+        );
+        assert_eq!(resume_target(Duration::from_secs(1), None), None);
     }
 
     #[test]

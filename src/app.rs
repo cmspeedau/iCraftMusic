@@ -65,6 +65,9 @@ fn text_cell(
     .inner
 }
 
+/// How often an open video's position is written down while it plays.
+const VIDEO_REMEMBER_INTERVAL: Duration = Duration::from_secs(10);
+
 /// How often finished metadata reads are folded into the lists. Each fold re-sorts the
 /// visible rows, so draining every frame would cost more than the reads themselves.
 const METADATA_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
@@ -162,6 +165,11 @@ pub struct LibraryApp {
     pub playback: Playback,
     pub video: crate::video::VideoPlayer,
     pub playing_video: Option<PathBuf>,
+    /// A video opened with a saved position still to seek to, kept until the pipeline
+    /// reports its length.
+    pub pending_video_resume: Option<(PathBuf, Duration)>,
+    /// When the open video's position was last written down.
+    pub last_video_remembered: Option<Instant>,
     pub playlists: Vec<storage::Playlist>,
     pub selected_playlist: Option<usize>,
     pub sort_ascending: bool,
@@ -598,37 +606,115 @@ impl LibraryApp {
         }
     }
 
-    /// Save the current audio position for the track that is playing, so it can
-    /// be resumed later (Continue Listening).
+    /// Record where an item was reached, for Continue Listening and Continue Watching.
+    fn remember_position_at(&mut self, path: PathBuf, position: Duration) {
+        if domain::should_remember(position) {
+            self.positions.insert(path, position);
+            self.dirty = true;
+        }
+    }
+
+    /// Save the current audio position for the track that is playing.
     fn remember_position(&mut self) {
         if let Some(path) = self.playback.current_path().cloned() {
             let position = self.playback.position();
-            if position > Duration::from_secs(2) {
-                self.positions.insert(path, position);
+            self.remember_position_at(path, position);
+        }
+    }
+
+    /// Save where the open video reached. Called on every transition and periodically
+    /// while playing, because a long film is usually not finished in one sitting.
+    fn remember_video_position(&mut self) {
+        if let Some(path) = self.playing_video.clone() {
+            let position = self.video.position();
+            self.remember_position_at(path, position);
+        }
+    }
+
+    /// The saved position worth resuming from, once the length is known.
+    fn resume_target(&self, path: &Path, duration: Option<Duration>) -> Option<Duration> {
+        let saved = *self.positions.get(path)?;
+        domain::resume_target(saved, duration)
+    }
+
+    /// Seek to a saved position if there is a meaningful one to resume from.
+    /// Returns true when playback was moved to the saved position.
+    fn resume_position(&mut self, path: &Path) -> bool {
+        let Some(target) = self.resume_target(path, self.playback.duration()) else {
+            return false;
+        };
+        if self.playback.seek(target).is_ok() {
+            self.status = Some(format!("Resumed at {}", domain::format_time(target)));
+            return true;
+        }
+        false
+    }
+
+    /// Apply a pending video resume once the pipeline has reported its length. Video
+    /// cannot decide at open time: the duration is unknown for the first frames.
+    fn poll_video_resume(&mut self) {
+        let Some((path, saved)) = self.pending_video_resume.clone() else {
+            return;
+        };
+        if self.playing_video.as_deref() != Some(path.as_path()) || !self.video.is_playing() {
+            self.pending_video_resume = None;
+            return;
+        }
+        let Some(total) = self.video.duration() else {
+            return;
+        };
+        self.pending_video_resume = None;
+        match domain::resume_target(saved, Some(total)) {
+            Some(target) => {
+                self.video.seek(target);
+                self.status = Some(format!("Resumed at {}", domain::format_time(target)));
+            }
+            // Close enough to the end that it counts as watched: start fresh and drop
+            // the saved spot rather than offering the same resume forever.
+            None => {
+                self.positions.remove(&path);
                 self.dirty = true;
             }
         }
     }
 
-    /// Seek to a saved position if there is a meaningful one to resume from.
-    /// Returns true when playback was moved to the saved position.
-    fn resume_position(&mut self, path: &PathBuf) -> bool {
-        let Some(saved) = self.positions.get(path).copied() else {
-            return false;
-        };
-        if saved <= Duration::from_secs(3) {
-            return false;
+    /// Clear the saved position when a video plays to the end.
+    fn poll_video_finished(&mut self) {
+        if !self.video.finished() {
+            return;
         }
-        if let Some(duration) = self.playback.duration() {
-            if saved >= duration.saturating_sub(Duration::from_secs(5)) {
-                return false; // near the end, start fresh
-            }
+        if let Some(path) = self.playing_video.take() {
+            self.positions.remove(&path);
+            self.dirty = true;
+            self.status = Some("Finished watching.".to_string());
         }
-        if self.playback.seek(saved).is_ok() {
-            self.status = Some(format!("Resumed at {}", domain::format_time(saved)));
-            return true;
+        self.pending_video_resume = None;
+        self.video.stop();
+    }
+
+    /// Leave the video surface, keeping the position for Continue Watching. Every exit
+    /// goes through here so a stop cannot forget to save.
+    fn stop_video(&mut self) {
+        self.remember_video_position();
+        self.pending_video_resume = None;
+        self.last_video_remembered = None;
+        self.video.stop();
+        self.playing_video = None;
+    }
+
+    /// Write the video position down while playing, so a crash or a power loss costs at
+    /// most one interval rather than the whole viewing session.
+    fn remember_video_periodically(&mut self) {
+        if self.playing_video.is_none() || !self.video.is_playing() {
+            return;
         }
-        false
+        let due = self
+            .last_video_remembered
+            .is_none_or(|at| at.elapsed() >= VIDEO_REMEMBER_INTERVAL);
+        if due {
+            self.last_video_remembered = Some(Instant::now());
+            self.remember_video_position();
+        }
     }
 
     fn play_track_for_section(&mut self, section: LibrarySection, index: usize) {
@@ -688,10 +774,7 @@ impl LibraryApp {
                 self.selected_section = section;
                 self.quick_view = None;
                 self.selected_playlist = None;
-                if self.playing_video.is_some() {
-                    self.video.stop();
-                    self.playing_video = None;
-                }
+                self.stop_video();
             }
         }
 
@@ -708,10 +791,7 @@ impl LibraryApp {
             if ui.selectable_label(selected, label).clicked() {
                 self.quick_view = Some(view);
                 self.selected_playlist = None;
-                if self.playing_video.is_some() {
-                    self.video.stop();
-                    self.playing_video = None;
-                }
+                self.stop_video();
             }
         }
 
@@ -1156,19 +1236,24 @@ impl LibraryApp {
         });
     }
 
-    /// Start a video in the embedded player and record the play.
+    /// Start a video in the embedded player, resuming it where it was left off.
     fn play_video(&mut self, path: &Path, ctx: &egui::Context) {
+        // Another film may be open and mid-play.
+        self.stop_video();
         self.playing_video = Some(path.to_path_buf());
+        // The length is unknown until the pipeline runs, so the decision is deferred.
+        let saved = self.positions.get(path).copied();
         if let Err(error) = self.video.play_file(path.to_path_buf(), ctx) {
             self.error = Some(error);
             self.playing_video = None;
         } else {
+            self.pending_video_resume = saved.map(|position| (path.to_path_buf(), position));
+            self.last_video_remembered = Some(Instant::now());
             domain::push_history(&mut self.history, path.to_path_buf());
             self.dirty = true;
         }
     }
 
-    /// The music section grouped by album, with a drill-in to one album's tracks.
     /// Cover Flow: one album centred, its neighbours either side, moved by keys or by
     /// clicking a side cover, with the focused album's tracks underneath.
     fn show_cover_flow(&mut self, ui: &mut egui::Ui, section: LibrarySection) {
@@ -2078,14 +2163,21 @@ impl LibraryApp {
 
     fn show_video_surface(&mut self, ui: &mut egui::Ui) {
         if ui.button("← Back to list").clicked() {
-            self.video.stop();
-            self.playing_video = None;
+            self.stop_video();
             return;
         }
         ui.add_space(8.0);
 
         if let Some(error) = self.video.error().map(str::to_owned) {
             ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
+            ui.label(
+                egui::RichText::new(
+                    "Video needs GStreamer demuxers and decoders for this container \
+                     (MP4/MKV). They are installed separately from this app.",
+                )
+                .small()
+                .weak(),
+            );
             ui.add_space(8.0);
         }
 
@@ -2132,8 +2224,7 @@ impl LibraryApp {
                 self.video.toggle();
             }
             if ui.button("⏹").clicked() {
-                self.video.stop();
-                self.playing_video = None;
+                self.stop_video();
             }
 
             let duration = self
@@ -2488,6 +2579,14 @@ impl LibraryApp {
 }
 
 impl eframe::App for LibraryApp {
+    /// Closing the window must not lose where the current item stopped, so the position
+    /// is written down before the last save runs.
+    fn on_exit(&mut self) {
+        self.remember_position();
+        self.remember_video_position();
+        self.save_if_needed();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui.ctx().set_visuals(egui::Visuals::dark());
         if self.playback.current_path().is_some() || self.scanning || self.video.is_playing() {
@@ -2547,6 +2646,9 @@ impl eframe::App for LibraryApp {
         self.sync_index();
         self.handle_shortcuts(ui.ctx());
         self.video.update(ui.ctx());
+        self.poll_video_resume();
+        self.poll_video_finished();
+        self.remember_video_periodically();
 
         egui::Panel::top("top_bar")
             .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(20, 14)))
@@ -3489,6 +3591,84 @@ mod tests {
             app.show_player_controls(ui);
         });
         assert!(app.show_shortcuts);
+    }
+
+    #[test]
+    fn saved_positions_are_only_kept_once_they_are_meaningful() {
+        let mut app = LibraryApp::default();
+        app.remember_position_at(PathBuf::from("/music/a.mp3"), Duration::from_secs(1));
+        assert!(
+            app.positions.is_empty(),
+            "one second in is not worth remembering"
+        );
+
+        app.remember_position_at(PathBuf::from("/music/a.mp3"), Duration::from_secs(30));
+        assert_eq!(
+            app.positions[&PathBuf::from("/music/a.mp3")],
+            Duration::from_secs(30)
+        );
+        assert!(app.dirty, "a new position should be scheduled for saving");
+    }
+
+    #[test]
+    fn resume_target_reads_the_saved_position_for_any_medium() {
+        let movie = PathBuf::from("/movies/a.mkv");
+        let app = LibraryApp {
+            positions: HashMap::from([(movie.clone(), Duration::from_secs(600))]),
+            ..Default::default()
+        };
+        // Video reports its length late, so an unknown total still resumes.
+        assert_eq!(
+            app.resume_target(&movie, None),
+            Some(Duration::from_secs(600))
+        );
+        // Five seconds from the end counts as finished; nine seconds from the end does
+        // not, so it still resumes.
+        assert_eq!(
+            app.resume_target(&movie, Some(Duration::from_secs(604))),
+            None
+        );
+        assert_eq!(
+            app.resume_target(&movie, Some(Duration::from_secs(609))),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            app.resume_target(&movie, Some(Duration::from_secs(3_600))),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            app.resume_target(&PathBuf::from("/movies/gone.mkv"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn stopping_video_clears_the_resume_intent() {
+        let path = PathBuf::from("/movies/a.mkv");
+        let mut app = LibraryApp {
+            playing_video: Some(path.clone()),
+            pending_video_resume: Some((path.clone(), Duration::from_secs(100))),
+            last_video_remembered: Some(Instant::now()),
+            ..Default::default()
+        };
+        app.stop_video();
+        assert!(app.playing_video.is_none());
+        assert!(
+            app.pending_video_resume.is_none(),
+            "a pending seek must not fire against the next file"
+        );
+        assert!(app.last_video_remembered.is_none());
+    }
+
+    #[test]
+    fn a_resume_intent_for_another_file_is_dropped() {
+        let mut app = LibraryApp {
+            playing_video: Some(PathBuf::from("/movies/b.mkv")),
+            pending_video_resume: Some((PathBuf::from("/movies/a.mkv"), Duration::from_secs(100))),
+            ..Default::default()
+        };
+        app.poll_video_resume();
+        assert!(app.pending_video_resume.is_none());
     }
 
     #[test]
