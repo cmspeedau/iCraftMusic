@@ -87,6 +87,21 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
         (_, "hint.group_by") => "Choose how this section is grouped",
         (_, "hint.add_favorite") => "Add to favorites",
         (_, "hint.remove_favorite") => "Remove from favorites",
+
+        (_, "hint.previous") => "Previous track (Ctrl or Cmd + Left)",
+        (_, "hint.next") => "Next track (Ctrl or Cmd + Right)",
+        (_, "hint.play") => "Play (Space)",
+        (_, "hint.pause") => "Pause (Space)",
+        (_, "hint.stop") => "Stop (Backspace)",
+        (_, "hint.volume") => "Volume (Up and Down arrows)",
+        (_, "hint.searchField") => "Search the current section (/ to focus)",
+
+        (_, "window.shortcuts") => "Keyboard shortcuts",
+        (_, "hint.shortcuts") => "Show the keyboard shortcuts",
+        (_, "hint.shortcutsIntro") => "Shortcuts work unless the search field has focus.",
+        (_, "hint.shortcutsCaveat") => {
+            "In Cover Flow, the left and right arrows browse albums instead of seeking."
+        }
         (_, "hint.open_album") => "Open this album",
         (_, "button.open_album") => "Open album",
         (_, "hint.open_artist") => "Show this artist's albums and tracks",

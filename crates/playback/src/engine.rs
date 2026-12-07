@@ -21,13 +21,26 @@ impl std::fmt::Display for PlaybackError {
     }
 }
 
-#[derive(Default)]
 pub struct Playback {
     output: Option<rodio::MixerDeviceSink>,
     player: Option<Player>,
     current_path: Option<PathBuf>,
     duration: Option<Duration>,
     error: Option<String>,
+    volume: f32,
+}
+
+impl Default for Playback {
+    fn default() -> Self {
+        Self {
+            output: None,
+            player: None,
+            current_path: None,
+            duration: None,
+            error: None,
+            volume: 1.0,
+        }
+    }
 }
 
 impl Playback {
@@ -57,6 +70,19 @@ impl Playback {
         self.player.as_ref().map_or(Duration::ZERO, Player::get_pos)
     }
 
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    /// Set the output level, clamped to full scale. The value is kept so the next
+    /// file starts at the same level rather than jumping back to full volume.
+    pub fn set_volume(&mut self, value: f32) {
+        self.volume = value.clamp(0.0, 1.0);
+        if let Some(player) = &self.player {
+            player.set_volume(self.volume);
+        }
+    }
+
     pub fn play_file(&mut self, path: PathBuf) -> Result<(), PlaybackError> {
         self.error = None;
         let result = self.start_file(path);
@@ -79,6 +105,7 @@ impl Playback {
                 .map_err(|error| PlaybackError::Device(error.to_string()))?
         };
         let player = Player::connect_new(output.mixer());
+        player.set_volume(self.volume);
         player.append(decoder);
         self.output = Some(output);
         self.player = Some(player);

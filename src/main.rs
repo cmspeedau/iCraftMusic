@@ -4,6 +4,7 @@ mod domain;
 mod l10n;
 mod library_index;
 mod media;
+mod shortcuts;
 mod storage;
 mod video;
 

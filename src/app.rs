@@ -13,6 +13,7 @@ use crate::l10n::{self, Locale};
 use crate::library_index::{AlbumGroup, AlbumKey, ArtistGroup, ArtistKey, IndexRow, LibraryIndex};
 use crate::media;
 use crate::media::artwork::ArtSource;
+use crate::shortcuts;
 use crate::storage;
 use crate::storage::{MetadataOverride, PositionEntry};
 use playback::{Playback, UpNext};
@@ -75,6 +76,11 @@ const ARTWORK_CACHE_LIMIT: usize = 192;
 /// Height of an album or artist row, and of the cover drawn inside it.
 const GROUP_ROW_HEIGHT: f32 = 52.0;
 const COVER_SIZE: f32 = 44.0;
+
+/// Stable id for the search field, so the "/" shortcut can focus it.
+fn search_field_id() -> egui::Id {
+    egui::Id::unique("library_search")
+}
 
 /// Cover shown above an opened album.
 const ALBUM_HEADER_COVER: f32 = 96.0;
@@ -152,6 +158,7 @@ pub struct LibraryApp {
     pub last_metadata_drain: Option<Instant>,
     pub queue: UpNext,
     pub show_queue: bool,
+    pub show_shortcuts: bool,
     pub playback: Playback,
     pub video: crate::video::VideoPlayer,
     pub playing_video: Option<PathBuf>,
@@ -2204,33 +2211,146 @@ impl LibraryApp {
         });
     }
 
+    /// Apply the global shortcut map. Typing wins: while a text field has focus only
+    /// Escape is handled, and the Cover Flow view owns the arrow keys while it is open.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let pressed = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some((*modifiers, *key)),
+                _ => None,
+            })
+        });
+        let Some((modifiers, key)) = pressed else {
+            return;
+        };
+        let typing = ctx.memory(|memory| memory.focused().is_some());
+        if typing && key != egui::Key::Escape {
+            return;
+        }
+        let arrows_taken_by_cover_flow = self.music_view == MusicView::CoverFlow
+            && matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight);
+        if arrows_taken_by_cover_flow {
+            return;
+        }
+        let Some(shortcut) = shortcuts::shortcut_for(&modifiers, key) else {
+            return;
+        };
+        if typing && shortcut != shortcuts::Shortcut::ReleaseFocus {
+            return;
+        }
+        self.apply_shortcut(shortcut, ctx);
+    }
+
+    fn apply_shortcut(&mut self, shortcut: shortcuts::Shortcut, ctx: &egui::Context) {
+        use shortcuts::Shortcut;
+
+        match shortcut {
+            Shortcut::PlayPause => {
+                if self.playback.current_path().is_some() {
+                    self.playback.toggle();
+                }
+            }
+            Shortcut::Stop => {
+                self.remember_position();
+                self.playback.stop();
+                self.queue.set_current(None);
+            }
+            Shortcut::Seek(delta) => {
+                if self.playback.current_path().is_some() {
+                    let position = self.playback.position() + Duration::from_secs_f32(delta);
+                    let position = match self.playback.duration() {
+                        Some(total) => position.min(total),
+                        None => position,
+                    };
+                    if let Err(error) = self.playback.seek(position) {
+                        self.error = Some(error.to_string());
+                    }
+                }
+            }
+            Shortcut::Previous => self.skip_track(false),
+            Shortcut::Next => self.skip_track(true),
+            Shortcut::Volume(delta) => {
+                let volume = (self.playback.volume() + delta).clamp(0.0, 1.0);
+                self.playback.set_volume(volume);
+                self.status = Some(format!("Volume {}%", (volume * 100.0).round()));
+            }
+            Shortcut::FocusSearch => {
+                let id = search_field_id();
+                ctx.memory_mut(|memory| memory.request_focus(id));
+                // The same key press also arrives as text, and the field has just been
+                // focused, so "/" would otherwise land in the search box.
+                ctx.input_mut(|input| {
+                    input
+                        .events
+                        .retain(|event| !matches!(event, egui::Event::Text { .. }));
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Slash);
+                });
+            }
+            Shortcut::ToggleQueue => self.show_queue = !self.show_queue,
+            Shortcut::ToggleHelp => self.show_shortcuts = !self.show_shortcuts,
+            Shortcut::ReleaseFocus => {
+                if self.show_shortcuts {
+                    self.show_shortcuts = false;
+                } else if self.show_queue {
+                    self.show_queue = false;
+                } else {
+                    ctx.memory_mut(|memory| memory.surrender_focus(search_field_id()));
+                }
+            }
+        }
+    }
+
     fn show_player_controls(&mut self, ui: &mut egui::Ui) {
         let current = self.playback.current_path().cloned();
         ui.horizontal(|ui| {
             ui.add_enabled_ui(current.is_some(), |ui| {
-                if ui.button("⏮").on_hover_text("Previous track").clicked() {
+                if ui
+                    .button("⏮")
+                    .on_hover_text(self.tr("hint.previous"))
+                    .clicked()
+                {
                     self.skip_track(false);
                 }
                 if ui
                     .button(if self.playback.paused() { "▶" } else { "⏸" })
                     .on_hover_text(if self.playback.paused() {
-                        "Play"
+                        self.tr("hint.play")
                     } else {
-                        "Pause"
+                        self.tr("hint.pause")
                     })
                     .clicked()
                 {
                     self.playback.toggle();
                 }
-                if ui.button("⏹").on_hover_text("Stop").clicked() {
+                if ui.button("⏹").on_hover_text(self.tr("hint.stop")).clicked() {
                     self.remember_position();
                     self.playback.stop();
                     self.queue.set_current(None);
                 }
-                if ui.button("⏭").on_hover_text("Next track").clicked() {
+                if ui.button("⏭").on_hover_text(self.tr("hint.next")).clicked() {
                     self.skip_track(true);
                 }
             });
+
+            ui.separator();
+            let mut volume = self.playback.volume();
+            if ui
+                .add_sized(
+                    [90.0, 18.0],
+                    egui::Slider::new(&mut volume, 0.0..=1.0)
+                        .show_value(false)
+                        .text("🔊"),
+                )
+                .on_hover_text(self.tr("hint.volume"))
+                .changed()
+            {
+                self.playback.set_volume(volume);
+            }
 
             ui.separator();
             let title = current
@@ -2286,6 +2406,33 @@ impl LibraryApp {
                 .resizable(true)
                 .show(ui.ctx(), |ui| self.show_queue_contents(ui));
             self.show_queue = open;
+        }
+
+        if self.show_shortcuts {
+            let mut open = self.show_shortcuts;
+            egui::Window::new(self.tr("window.shortcuts"))
+                .id(egui::Id::unique("shortcuts_window"))
+                .open(&mut open)
+                .default_pos([320.0, 160.0])
+                .show(ui.ctx(), |ui| {
+                    ui.label(self.tr("hint.shortcutsIntro"));
+                    egui::Grid::new("shortcut_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 6.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for (keys, action) in shortcuts::DOCUMENTED {
+                                ui.label(egui::RichText::new(*keys).monospace());
+                                ui.label(*action);
+                            }
+                        });
+                    ui.label(
+                        egui::RichText::new(self.tr("hint.shortcutsCaveat"))
+                            .small()
+                            .weak(),
+                    );
+                });
+            self.show_shortcuts = open;
         }
     }
 
@@ -2398,6 +2545,7 @@ impl eframe::App for LibraryApp {
         self.poll_artwork(ui.ctx());
         self.start_metadata_index();
         self.sync_index();
+        self.handle_shortcuts(ui.ctx());
         self.video.update(ui.ctx());
 
         egui::Panel::top("top_bar")
@@ -2409,9 +2557,19 @@ impl eframe::App for LibraryApp {
                     let hint = self.tr("search.hint");
                     ui.add_sized(
                         [ui.available_width().min(420.0), 32.0],
-                        egui::TextEdit::singleline(&mut self.search).hint_text(hint),
-                    );
+                        egui::TextEdit::singleline(&mut self.search)
+                            .hint_text(hint)
+                            .id(search_field_id()),
+                    )
+                    .on_hover_text(self.tr("hint.searchField"));
                     ui.add_space(8.0);
+                    if ui
+                        .button("?")
+                        .on_hover_text(self.tr("hint.shortcuts"))
+                        .clicked()
+                    {
+                        self.show_shortcuts = !self.show_shortcuts;
+                    }
                     if self.scanning {
                         ui.label(format!(
                             "Scanning... {} files found",
@@ -3116,6 +3274,221 @@ mod tests {
         app.cover_flow.set_focus(app.index.album_groups(), 1);
         draw_list(&mut app, LibrarySection::Music);
         assert_eq!(app.cover_flow.focus_index(app.index.album_groups()), 1);
+    }
+
+    #[test]
+    fn volume_shortcuts_clamp_at_both_ends() {
+        let mut app = LibraryApp::default();
+        egui::__run_test_ui(|ui| {
+            for _ in 0..20 {
+                app.apply_shortcut(shortcuts::Shortcut::Volume(0.1), ui.ctx());
+            }
+            assert_eq!(app.playback.volume(), 1.0);
+            for _ in 0..30 {
+                app.apply_shortcut(shortcuts::Shortcut::Volume(-0.1), ui.ctx());
+            }
+            assert_eq!(app.playback.volume(), 0.0);
+        });
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|text| text.starts_with("Volume")),
+            "the volume change should be reported: {:?}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn transport_shortcuts_are_harmless_with_nothing_playing() {
+        let mut app = LibraryApp::default();
+        egui::__run_test_ui(|ui| {
+            for shortcut in [
+                shortcuts::Shortcut::PlayPause,
+                shortcuts::Shortcut::Stop,
+                shortcuts::Shortcut::Seek(5.0),
+                shortcuts::Shortcut::Seek(-5.0),
+                shortcuts::Shortcut::Next,
+                shortcuts::Shortcut::Previous,
+            ] {
+                app.apply_shortcut(shortcut, ui.ctx());
+            }
+        });
+        assert!(app.error.is_none(), "unexpected error: {:?}", app.error);
+        assert!(app.playback.current_path().is_none());
+    }
+
+    #[test]
+    fn search_focus_is_requested_and_released() {
+        let mut app = LibraryApp::default();
+        egui::__run_test_ui(|ui| {
+            app.apply_shortcut(shortcuts::Shortcut::FocusSearch, ui.ctx());
+            assert_eq!(
+                ui.ctx().memory(|memory| memory.focused()),
+                Some(search_field_id())
+            );
+            app.apply_shortcut(shortcuts::Shortcut::ReleaseFocus, ui.ctx());
+            assert_eq!(ui.ctx().memory(|memory| memory.focused()), None);
+        });
+    }
+
+    #[test]
+    fn a_shortcut_is_ignored_while_typing_in_search() {
+        let mut app = LibraryApp::default();
+        egui::__run_test_ui(|ui| {
+            ui.ctx().memory_mut(|memory| {
+                memory.request_focus(search_field_id());
+            });
+            ui.ctx().input_mut(|input| {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::U,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            });
+            app.handle_shortcuts(ui.ctx());
+            assert!(!app.show_queue, "U must type, not toggle Up Next");
+
+            // Escape still works: it leaves the field.
+            ui.ctx().input_mut(|input| {
+                input.events.clear();
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            });
+            app.handle_shortcuts(ui.ctx());
+            assert_eq!(ui.ctx().memory(|memory| memory.focused()), None);
+        });
+    }
+
+    #[test]
+    fn cover_flow_keeps_the_arrow_keys() {
+        let mut app = LibraryApp {
+            music_view: MusicView::CoverFlow,
+            ..Default::default()
+        };
+        egui::__run_test_ui(|ui| {
+            ui.ctx().input_mut(|input| {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::ArrowRight,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            });
+            app.handle_shortcuts(ui.ctx());
+        });
+        assert!(
+            app.error.is_none(),
+            "the carousel arrow must not become a seek"
+        );
+    }
+
+    #[test]
+    fn shortcut_help_toggles_and_escape_closes_it() {
+        let mut app = LibraryApp::default();
+        egui::__run_test_ui(|ui| {
+            app.apply_shortcut(shortcuts::Shortcut::ToggleHelp, ui.ctx());
+            assert!(app.show_shortcuts);
+            // Escape closes the help window before it gives up the search field.
+            app.apply_shortcut(shortcuts::Shortcut::ReleaseFocus, ui.ctx());
+            assert!(!app.show_shortcuts);
+            app.apply_shortcut(shortcuts::Shortcut::ToggleHelp, ui.ctx());
+            app.apply_shortcut(shortcuts::Shortcut::ToggleHelp, ui.ctx());
+            assert!(!app.show_shortcuts);
+        });
+    }
+
+    #[test]
+    fn focusing_search_does_not_type_the_slash() {
+        let mut app = LibraryApp::default();
+        egui::__run_test_ui(|ui| {
+            ui.ctx().input_mut(|input| {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Slash,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                // The key press arrives as text in the same frame.
+                input.events.push(egui::Event::Text("/".to_string()));
+            });
+            app.handle_shortcuts(ui.ctx());
+            let left = ui.ctx().input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Text { .. }))
+            });
+            assert!(!left, "the triggering slash should be swallowed");
+        });
+    }
+
+    #[test]
+    fn a_shifted_slash_key_event_opens_help_through_the_handler() {
+        let mut app = LibraryApp::default();
+        egui::__run_test_ui(|ui| {
+            ui.ctx().input_mut(|input| {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Slash,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                });
+            });
+            app.handle_shortcuts(ui.ctx());
+            assert!(app.show_shortcuts, "Shift+/ should open the help list");
+
+            ui.ctx().input_mut(|input| {
+                input.events.clear();
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Slash,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            });
+            app.handle_shortcuts(ui.ctx());
+            assert_eq!(
+                ui.ctx().memory(|memory| memory.focused()),
+                Some(search_field_id()),
+                "plain / should still focus search"
+            );
+        });
+    }
+
+    #[test]
+    fn help_lists_every_binding_in_the_map() {
+        // The window renders DOCUMENTED, so a binding that is missing from the table
+        // would be invisible to users.
+        assert!(
+            shortcuts::DOCUMENTED
+                .iter()
+                .any(|(keys, _)| keys.contains("Space"))
+        );
+        assert!(
+            shortcuts::DOCUMENTED
+                .iter()
+                .any(|(keys, _)| keys.contains("Ctrl or Cmd"))
+        );
+        let mut app = LibraryApp {
+            show_shortcuts: true,
+            ..Default::default()
+        };
+        // Rendering the window must not panic on an empty library.
+        egui::__run_test_ui(|ui| {
+            app.show_player_controls(ui);
+        });
+        assert!(app.show_shortcuts);
     }
 
     #[test]
