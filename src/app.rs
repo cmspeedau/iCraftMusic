@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::cover_flow::{self, CarouselAction};
 use crate::domain;
 use crate::domain::LibrarySection;
 use crate::l10n::{self, Locale};
@@ -17,6 +18,22 @@ use crate::storage::{MetadataOverride, PositionEntry};
 use playback::{Playback, UpNext};
 
 use storage::LibraryData;
+
+/// How far from the centre a side cover sits. Each cover overlaps the one nearer the
+/// middle by a third of its own width, which keeps the row compact without hiding an
+/// album completely.
+fn side_distance(offset: isize, centre_size: f32) -> f32 {
+    let mut edge = centre_size * 0.5;
+    for (step, scale) in [0.66f32, 0.42].into_iter().enumerate() {
+        let size = centre_size * scale;
+        let centre = edge + size * 0.5 - size * 0.33;
+        if step + 1 == offset.unsigned_abs() {
+            return centre;
+        }
+        edge = centre + size * 0.5;
+    }
+    edge
+}
 
 /// A fixed-position cell inside a list row.
 fn fixed_cell(x: f32, y: f32, width: f32, height: f32) -> egui::Rect {
@@ -76,6 +93,7 @@ pub enum MusicView {
     Tracks,
     Albums,
     Artists,
+    CoverFlow,
 }
 
 /// Which cached row order a list is rendering.
@@ -153,6 +171,7 @@ pub struct LibraryApp {
     pub music_view: MusicView,
     pub selected_album: Option<AlbumKey>,
     pub selected_artist: Option<ArtistKey>,
+    pub cover_flow: cover_flow::Carousel,
     /// Decoded covers by source; `None` means the source holds no usable image.
     pub artwork: HashMap<ArtSource, Option<egui::TextureHandle>>,
     /// Insertion order of `artwork`, used to drop the oldest covers.
@@ -178,6 +197,7 @@ impl LibraryApp {
             app.music_view = match view.to_lowercase().as_str() {
                 "albums" => MusicView::Albums,
                 "artists" => MusicView::Artists,
+                "coverflow" | "cover" => MusicView::CoverFlow,
                 _ => MusicView::Tracks,
             };
         }
@@ -789,6 +809,7 @@ impl LibraryApp {
                     (MusicView::Tracks, "view.tracks"),
                     (MusicView::Albums, "view.albums"),
                     (MusicView::Artists, "view.artists"),
+                    (MusicView::CoverFlow, "view.coverFlow"),
                 ] {
                     let active = self.music_view == view;
                     if ui
@@ -877,6 +898,13 @@ impl LibraryApp {
             }
             MusicView::Artists => {
                 self.show_artists(ui, section);
+                if self.editing.is_some() {
+                    self.show_editor(ui);
+                }
+                return;
+            }
+            MusicView::CoverFlow => {
+                self.show_cover_flow(ui, section);
                 if self.editing.is_some() {
                     self.show_editor(ui);
                 }
@@ -1134,6 +1162,164 @@ impl LibraryApp {
     }
 
     /// The music section grouped by album, with a drill-in to one album's tracks.
+    /// Cover Flow: one album centred, its neighbours either side, moved by keys or by
+    /// clicking a side cover, with the focused album's tracks underneath.
+    fn show_cover_flow(&mut self, ui: &mut egui::Ui, section: LibrarySection) {
+        self.index.ensure_albums(&self.search, self.sort_ascending);
+        let total = self.index.album_groups().len();
+        if total == 0 {
+            ui.label(self.tr("search.no_results"));
+            return;
+        }
+
+        // The search field owns the arrow keys and Enter while it has focus, so the
+        // carousel only takes keys when nothing is being typed into.
+        let typing = ui.memory(|memory| memory.focused().is_some());
+        if !typing {
+            let pressed = ui.input(|input| {
+                [
+                    egui::Key::ArrowLeft,
+                    egui::Key::ArrowRight,
+                    egui::Key::Enter,
+                    egui::Key::Space,
+                    egui::Key::Escape,
+                ]
+                .into_iter()
+                .find(|key| input.key_pressed(*key))
+            });
+            if pressed == Some(egui::Key::Escape) {
+                self.music_view = MusicView::Albums;
+                self.cover_flow.clear();
+                return;
+            }
+            match pressed.and_then(cover_flow::key_action) {
+                Some(CarouselAction::Previous) => {
+                    self.cover_flow.step(self.index.album_groups(), -1)
+                }
+                Some(CarouselAction::Next) => self.cover_flow.step(self.index.album_groups(), 1),
+                Some(CarouselAction::Open) => {
+                    let tracks = self.focused_album_tracks();
+                    self.play_album(&tracks);
+                }
+                None => {}
+            }
+        }
+
+        let focus = self.cover_flow.focus_index(self.index.album_groups());
+        let key = self
+            .index
+            .album_groups()
+            .get(focus)
+            .map(|album| album.key.clone());
+        let Some(key) = key else { return };
+
+        let band_height = (ui.available_height() * 0.45).clamp(140.0, 240.0);
+        let (band, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), band_height),
+            egui::Sense::hover(),
+        );
+        let centre_size = band.height() - 16.0;
+        let centre_x = band.center().x;
+
+        // Draw far covers first so nearer ones overlap them.
+        for (offset, scale) in [(-2isize, 0.42f32), (2, 0.42), (-1, 0.66), (1, 0.66)] {
+            let position = focus as isize + offset;
+            if position < 0 || position as usize >= total {
+                continue;
+            }
+            let Some(album) = self.index.album_groups().get(position as usize) else {
+                continue;
+            };
+            let size = centre_size * scale;
+            let distance = side_distance(offset, centre_size);
+            let cell = egui::Rect::from_center_size(
+                egui::pos2(
+                    centre_x + distance * offset.signum() as f32,
+                    band.center().y,
+                ),
+                egui::vec2(size, size),
+            );
+            let source = self.album_art_source(&album.tracks);
+            self.show_artwork(ui, cell, source);
+            if ui
+                .interact(
+                    cell,
+                    ui.scope_id().with(("coverflow", position)),
+                    egui::Sense::click(),
+                )
+                .on_hover_text(self.tr("hint.coverFlowSide"))
+                .clicked()
+            {
+                let groups = self.index.album_groups();
+                self.cover_flow.set_focus(groups, position as usize);
+            }
+        }
+
+        let centre_cell = egui::Rect::from_center_size(
+            egui::pos2(centre_x, band.center().y),
+            egui::vec2(centre_size, centre_size),
+        );
+        let tracks = self.focused_album_tracks();
+        let source = self.album_art_source(&tracks);
+        self.show_artwork(ui, centre_cell, source);
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(self.album_label(&key)).strong());
+            if let Some(artist) = key.artist.as_deref() {
+                ui.label(egui::RichText::new(artist).weak());
+            }
+            let count = l10n::trf(
+                self.locale,
+                "album.track_count",
+                &[&tracks.len().to_string()],
+            );
+            ui.label(egui::RichText::new(count).small().weak());
+            if let Some(duration) = self.album_duration(&tracks) {
+                ui.label(
+                    egui::RichText::new(format!("({})", domain::format_time(duration)))
+                        .small()
+                        .weak(),
+                );
+            }
+            if ui
+                .button(self.tr("button.play"))
+                .on_hover_text(self.tr("hint.play_album"))
+                .clicked()
+            {
+                self.play_album(&tracks);
+            }
+            if ui.button(self.tr("button.open_album")).clicked() {
+                self.selected_album = Some(key.clone());
+            }
+        });
+        ui.label(
+            egui::RichText::new(self.tr("hint.coverFlowKeys"))
+                .small()
+                .weak(),
+        );
+        ui.add_space(8.0);
+
+        self.index
+            .ensure_album_rows(&key, &self.search, self.sort_ascending);
+        let rows = self.index.album_rows().len();
+        if rows == 0 {
+            ui.label(self.tr("search.no_results"));
+            return;
+        }
+        self.show_track_rows(ui, section, true, RowSource::Album, rows);
+    }
+
+    /// Rows of the album the carousel is centred on.
+    fn focused_album_tracks(&self) -> Vec<usize> {
+        let focus = self.cover_flow.focus_index(self.index.album_groups());
+        self.index
+            .album_groups()
+            .get(focus)
+            .map(|album| album.tracks.clone())
+            .unwrap_or_default()
+    }
+
     fn show_albums(&mut self, ui: &mut egui::Ui, section: LibrarySection) {
         if let Some(key) = self.selected_album.clone() {
             self.show_album_tracks(ui, section, &key);
@@ -2890,6 +3076,46 @@ mod tests {
         assert!(app.metadata_index_stalled);
         assert!(app.error.is_some(), "a dead worker must be reported");
         assert!(app.status.is_none());
+    }
+
+    #[test]
+    fn cover_flow_centres_the_focused_album_and_lists_its_tracks() {
+        let (_dir, mut app) = album_library();
+        app.music_view = MusicView::CoverFlow;
+        app.sort_ascending = true;
+        draw_list(&mut app, LibrarySection::Music);
+        assert_eq!(app.cover_flow.focus_index(app.index.album_groups()), 0);
+        assert_eq!(app.index.album_rows().len(), 2);
+
+        app.cover_flow.step(app.index.album_groups(), 1);
+        draw_list(&mut app, LibrarySection::Music);
+        assert_eq!(app.cover_flow.focus_index(app.index.album_groups()), 1);
+        // The track list under the carousel follows the centred album.
+        assert_eq!(app.index.album_rows().len(), 1);
+    }
+
+    #[test]
+    fn cover_flow_still_renders_an_album_without_art() {
+        let (_dir, mut app) = album_library();
+        app.music_view = MusicView::CoverFlow;
+        app.sort_ascending = true;
+        app.sync_index();
+        app.index.ensure_albums("", true);
+        let singles = app
+            .index
+            .album_groups()
+            .iter()
+            .find(|album| album.key.album.is_none())
+            .expect("the untagged track should form an album group");
+        assert_eq!(
+            app.album_art_source(&singles.tracks),
+            None,
+            "the fixture has no embedded picture or folder image"
+        );
+
+        app.cover_flow.set_focus(app.index.album_groups(), 1);
+        draw_list(&mut app, LibrarySection::Music);
+        assert_eq!(app.cover_flow.focus_index(app.index.album_groups()), 1);
     }
 
     #[test]

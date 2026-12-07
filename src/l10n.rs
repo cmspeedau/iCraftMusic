@@ -72,6 +72,12 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
         (_, "view.tracks") => "Tracks",
         (_, "view.albums") => "Albums",
         (_, "view.artists") => "Artists",
+        (_, "view.coverFlow") => "Cover Flow",
+
+        (_, "hint.coverFlowKeys") => {
+            "Left and right browse albums, Enter plays the album, Escape leaves the view"
+        }
+        (_, "hint.coverFlowSide") => "Bring this album to the front",
 
         (_, "album.singles") => "Singles",
         (_, "album.track_count") => "{} tracks",
@@ -82,6 +88,7 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
         (_, "hint.add_favorite") => "Add to favorites",
         (_, "hint.remove_favorite") => "Remove from favorites",
         (_, "hint.open_album") => "Open this album",
+        (_, "button.open_album") => "Open album",
         (_, "hint.open_artist") => "Show this artist's albums and tracks",
         (_, "hint.play_album") => "Play the album from its first track",
         (_, "hint.play_artist") => "Play every album by this artist",

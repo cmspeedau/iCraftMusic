@@ -1,4 +1,5 @@
 mod app;
+mod cover_flow;
 mod domain;
 mod l10n;
 mod library_index;

@@ -39,7 +39,7 @@ pub struct AlbumGroup {
     pub key: AlbumKey,
     /// Row numbers of the album's tracks, in play order.
     pub tracks: Vec<usize>,
-    sort_key: String,
+    pub(crate) sort_key: String,
 }
 
 /// Identifies one artist. Tracks with no artist tag collect under `None`.
